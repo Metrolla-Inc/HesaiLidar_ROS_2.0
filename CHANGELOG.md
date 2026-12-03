@@ -2,6 +2,11 @@
 
 All notable changes to the Hesai Lidar ROS2 Driver project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **sensor-tool `set-time`**: `sensor-tool set-time --ip A --source gps|ptp [--dry-run] --driver-stopped` sets the sensor's clock source alone (`ptp.clock_source`), so a clock source changed by `set-ptp` can be put back from the unit. HTTP `clock_source` where the sensor answers `pandar.cgi` (the XT32 class), PTC 0x1f elsewhere, in one PTC session; the PTP profile, transport and domain are left as they are. It reads first, sends nothing when the source is already as asked, reads back, and answers with the same JSON object and exit codes as the other commands.
+
 ## [1.5.1] - 2024-03-21
 
 ### Added

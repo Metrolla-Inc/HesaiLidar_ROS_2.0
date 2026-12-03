@@ -169,6 +169,7 @@ sensor-tool probe|get-net --ip A [--driver-stopped]
 sensor-tool set-net  --ip A --new-ip B --netmask M --gateway G [--no-reboot] [--dry-run] --driver-stopped
 sensor-tool set-dest --ip A --dest-ip H --data-port P [--dry-run] --driver-stopped
 sensor-tool set-ptp  --ip A --transport L2|UDPv4 --domain N --delay-mechanism E2E|P2P --timescale UTC|TAI [--dry-run] --driver-stopped
+sensor-tool set-time --ip A --source gps|ptp [--model M] [--dry-run] [--verify-timeout S] --driver-stopped   (beside interface version 1)
 ```
 
 One JSON object per run; exit 0 reported/set/unchanged, 2 a dry run that would change, 1
@@ -179,6 +180,7 @@ refused/failed/no answer, 3 unsupported, 5 a change sent and not read back.
 | identity, destination, clock and PTP settings | HTTP, driver running | PTC, driver stopped |
 | netmask, gateway | one PTC session, driver stopped | PTC |
 | `set-ptp` | HTTP only: `clock_source`, `ptp_configuration` | PTC 0x1f, 0x24 |
+| `set-time` | HTTP only: `clock_source` (0 GPS, 1 PTP) | PTC 0x1f (one byte: 0 GPS, 1 PTP) |
 | `set-dest`, `set-net` | one PTC session (0x20, 0x21; restart 0x10 only if the address is not taken live) | the same |
 
 - **Never two PTC sessions.** Extra PTC sessions dropped an XT32's Ethernet link in the fleet.
@@ -187,6 +189,14 @@ refused/failed/no answer, 3 unsupported, 5 a change sent and not read back.
   `--driver-stopped`.
 - Reading and writing are separate code (`Ptc.read` / `http_get` against `Writer`); the factory
   reset (0x25) and the firmware upgrade (0x83) are in `PTC_NEVER` and cannot be sent.
+- **`set-time` puts the clock source back.** `set-ptp` makes PTP the clock source and says in
+  `before.ptp.clock_source` what it was; `set-time --source gps|ptp` sets the clock source alone,
+  so that change can be undone from the unit. It writes `ptp.clock_source` and nothing else (the
+  PTP profile, transport, domain and intervals stay), reads first, sends nothing when the source
+  is already so (`unchanged`), and reads back. It needs `--driver-stopped` on both kinds of
+  sensor, as `set-ptp` does. A sensor whose `lidar_config` shows no `ClockSource` is
+  `unsupported` and nothing is written. A source that reads as neither GPS nor PTP
+  (`unknown(N)`) can be changed, with a warning that `set-time` cannot put that value back.
 - No HTTP key for the address or the destination is in any source, so none is tried.
 - The sources of every code and key are in the module's text. `--channel ptc|http` forces one
   channel for a bench check; the host never passes it.
