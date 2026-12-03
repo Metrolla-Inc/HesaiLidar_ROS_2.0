@@ -5,10 +5,15 @@ It listens on every address in `addresses` and answers only on the one it has no
 move it. It records every PTC command code (`codes`), every HTTP query (`queries`), how many PTC
 sessions were opened (`ptc_sessions`) and how many were open at once (`max_open`).
 
+The clock source (0 GPS, 1 PTP) is one value, set and shown on both channels: set by PTC 0x1F (one
+byte) and by HTTP `clock_source`, shown at byte 29 of the configuration (0x08) and as
+`lidar_config` ClockSource. Any other value is refused on both.
+
 Faults: `refuse` (code -> PTC return code), `live=False` (a new address is taken only at a
 restart), `deaf` (codes it acknowledges and does not take), `vanish` (after this code it answers
 nowhere), `no_ptp_config` (0x26 is refused), `http_dest=False` / `http_ptp=False` (lidar_config
-without the destination / without PTPConfig), `http_clock=False` (without ClockSource).
+without the destination / without PTPConfig), `http_clock=False` (without ClockSource),
+`http_refuse` (HTTP keys whose write is answered with an error).
 """
 
 from __future__ import annotations
@@ -42,6 +47,7 @@ class FakeHesai:
         self.no_ptp_config = faults.pop("no_ptp_config", False)
         self.http_dest, self.http_ptp = faults.pop("http_dest", True), faults.pop("http_ptp", True)
         self.http_clock = faults.pop("http_clock", True)
+        self.http_refuse = tuple(faults.pop("http_refuse", ()))
         assert not faults, faults
         self.codes, self.payloads, self.queries = [], {}, []
         self.ptc_sessions = self.open = self.max_open = 0
@@ -162,7 +168,7 @@ class FakeHesai:
             if self.pending_ip:
                 self.ip, self.pending_ip = self.pending_ip, None
             return 0, b""
-        if code == 0x1F and len(payload) == 1:
+        if code == 0x1F and payload in (b"\x00", b"\x01"):
             self.clock_source = payload[0]
             return 0, b""
         if code == 0x24 and len(payload) == (7 if self.extended_ptp else 6) and payload[0] == 0:
@@ -231,6 +237,8 @@ class FakeHesai:
         prefix = "action=set&object=lidar&key="
         if query.startswith(prefix):
             key, _, value = query[len(prefix):].partition("&value=")
+            if key in self.http_refuse:
+                return None
             if "http:" + key in self.deaf:
                 return {"Head": ok}
             if key == "clock_source" and value in ("0", "1"):

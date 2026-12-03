@@ -22,7 +22,7 @@ KEYS = {"sensor_tool", "vendor", "command", "ip", "outcome", "exit_code", "messa
 NET = ["--new-ip", B, "--netmask", "255.0.0.0", "--gateway", "127.0.0.254"]
 DEST = ["--dest-ip", "127.0.0.77", "--data-port", "2369"]
 PTP = ["--transport", "L2", "--domain", "3", "--delay-mechanism", "E2E", "--timescale", "TAI", "--profile", "1588v2", "--clock-source", "ptp"]
-SETS = {"set-net": NET, "set-dest": DEST, "set-ptp": PTP}
+SETS = {"set-net": NET, "set-dest": DEST, "set-ptp": PTP, "set-time": ["--source", "ptp"]}
 
 
 @pytest.fixture(autouse=True)
@@ -270,7 +270,7 @@ def test_an_http_sensor_is_read_over_http_alone_with_the_driver_running():
         assert state["dest"] == {"ip": "127.0.0.9", "data_port": 2368, "gps_port": 10110}
         assert state["ptp"]["clock_source"] == "gps" and state["ptp"]["status"] == "Free Run" and state["ptp"]["transport"] == "UDPv4"
         assert "ClockSource" in state["http_keys"] and any("net.netmask" in w for w in answer["warnings"])
-        for command in ("set-dest", "set-ptp"):  # their dry runs need no PTC session either
+        for command in ("set-dest", "set-ptp", "set-time"):  # their dry runs need no PTC session either
             run(fake, command, "--ip", A, *SETS[command], "--dry-run", expect="changes")
         assert fake.ptc_sessions == 0 and answer["sessions"]["ptc"] == 0
         assert fake.queries and all(query.startswith("action=get&object=") for query in fake.queries)
@@ -344,7 +344,7 @@ def test_set_net_on_an_http_sensor_uses_one_ptc_session(live):
 def test_a_model_known_to_answer_http_is_never_read_over_ptc_instead():
     """An XT32 whose web server does not answer is "no answer", not a reason for a PTC session."""
     with FakeHesai(http=False) as fake:
-        for command, values in (("probe", []), ("get-net", []), ("set-ptp", PTP)):
+        for command, values in (("probe", []), ("get-net", []), ("set-ptp", PTP), ("set-time", SETS["set-time"])):
             run(fake, command, "--ip", A, "--model", "PandarXT-32", *values, "--driver-stopped", expect="no-answer")
         run(fake, "probe", "--ip", A, "--model", "PandarXT-32", "--driver-stopped", "--channel", "ptc", expect="refused")
         assert fake.ptc_sessions == 0 and fake.codes == []
@@ -365,12 +365,191 @@ def test_channel_http_refuses_what_needs_ptc():
         assert fake.ptc_sessions == 0
 
 
+# --- set-time: the clock source alone ------------------------------------------------------------------
+#
+# A command beside interface version 1: the same answer, the same rules. `SETS` has it too, so the
+# tests above of "reads and dry runs send no write" and "every write needs --driver-stopped" cover it.
+
+SET = "action=set&object=lidar&key="
+
+
+def http_writes(fake):
+    return [query for query in fake.queries if "action=set" in query]
+
+
+def ptp_settings(fake):
+    return fake.profile, fake.domain, fake.network, fake.intervals
+
+
+def test_set_time_over_ptc_sets_the_clock_source_both_ways_and_is_idempotent():
+    with FakeHesai() as fake:
+        fake.domain, fake.network, fake.intervals = 5, 1, (0, -3, -1)
+        kept = ptp_settings(fake)
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--driver-stopped", expect="set")
+        assert status == 0 and answer["changed"] == ["ptp.clock_source"] and answer["wanted"] == {"ptp": {"clock_source": "ptp"}}
+        assert answer["before"]["ptp"]["clock_source"] == "gps" and answer["after"]["ptp"]["clock_source"] == "ptp"
+        assert answer["verified"] is True and answer["answers_at"] == A and answer["reboot"] == "none" and answer["unsupported"] == []
+        assert answer["identity"]["serial"] == "XT0000000000001" and answer["after"]["channel"] == "ptc" and answer["warnings"] == []
+        assert fake.clock_source == 1 and fake.payloads[0x1F] == [b"\x01"] and answer["sessions"]["ptc"] == 1
+        run(fake, "set-time", "--ip", A, "--source", "ptp", "--driver-stopped", expect="unchanged")
+        assert fake.codes.count(0x1F) == 1  # nothing sent the second time
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "gps", "--driver-stopped", expect="set")  # and back
+        assert status == 0 and answer["changed"] == ["ptp.clock_source"] and answer["sessions"]["ptc"] == 1
+        assert answer["before"]["ptp"]["clock_source"] == "ptp" and answer["after"]["ptp"]["clock_source"] == "gps"
+        assert fake.clock_source == 0 and fake.payloads[0x1F] == [b"\x01", b"\x00"]
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "gps", "--driver-stopped", expect="unchanged")
+        assert status == 0 and answer["changed"] == [] and answer["verified"] is True and fake.codes.count(0x1F) == 2
+        # only the clock source: the PTP configuration is never written, and is as it was
+        assert writes(fake) == ([0x1F, 0x1F], []) and ptp_settings(fake) == kept and fake.queries == []
+        assert fake.max_open == 1
+
+
+def test_set_time_over_http_sets_the_clock_source_both_ways_and_is_idempotent():
+    with FakeHesai(http=True) as fake:
+        fake.domain, fake.network, fake.intervals = 5, 1, (0, -3, -1)
+        kept = ptp_settings(fake)
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--driver-stopped", expect="set")
+        assert status == 0 and answer["changed"] == ["ptp.clock_source"] and answer["wanted"] == {"ptp": {"clock_source": "ptp"}}
+        assert answer["before"]["ptp"]["clock_source"] == "gps" and answer["after"]["ptp"]["clock_source"] == "ptp"
+        assert answer["verified"] is True and answer["answers_at"] == A and answer["after"]["channel"] == "http"
+        assert answer["identity"]["model"] == "XT32M2X" and fake.clock_source == 1
+        assert http_writes(fake) == [SET + "clock_source&value=1"]
+        run(fake, "set-time", "--ip", A, "--source", "ptp", "--driver-stopped", expect="unchanged")
+        assert len(http_writes(fake)) == 1  # nothing sent the second time
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "gps", "--driver-stopped", expect="set")  # and back
+        assert status == 0 and answer["changed"] == ["ptp.clock_source"]
+        assert answer["before"]["ptp"]["clock_source"] == "ptp" and answer["after"]["ptp"]["clock_source"] == "gps"
+        assert fake.clock_source == 0 and http_writes(fake) == [SET + "clock_source&value=1", SET + "clock_source&value=0"]
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "gps", "--driver-stopped", expect="unchanged")
+        assert status == 0 and answer["changed"] == [] and len(http_writes(fake)) == 2
+        # HTTP alone: never a PTC session, never ptp_configuration, and the PTP configuration is as it was
+        assert fake.ptc_sessions == 0 and fake.codes == [] and answer["sessions"]["ptc"] == 0 and ptp_settings(fake) == kept
+
+
+def test_set_time_undoes_the_clock_source_of_set_ptp_and_leaves_the_rest():
+    for http in (False, True):
+        with FakeHesai(http=http) as fake:
+            answer, _ = run(fake, "set-ptp", "--ip", A, *PTP, "--driver-stopped", expect="set")
+            before = answer["before"]["ptp"]["clock_source"]
+            assert before == "gps" and fake.clock_source == 1
+            answer, _ = run(fake, "set-time", "--ip", A, "--source", before, "--driver-stopped", expect="set")
+            assert answer["after"]["ptp"]["clock_source"] == "gps" and fake.clock_source == 0
+            assert (fake.profile, fake.domain, fake.network) == (0, 3, 1)  # what set-ptp set of PTP stays
+
+
+@pytest.mark.parametrize("http", [False, True])
+def test_set_time_dry_run_says_what_would_change_and_writes_nothing(http):
+    with FakeHesai(http=http) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--dry-run", "--driver-stopped", expect="changes")
+        assert status == 2 and answer["changed"] == ["ptp.clock_source"] and answer["before"]["ptp"]["clock_source"] == "gps"
+        assert answer["after"] is None and answer["verified"] is None
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "gps", "--dry-run", "--driver-stopped", expect="unchanged")
+        assert status == 0 and answer["changed"] == []
+        assert writes(fake) == ([], []) and fake.clock_source == 0
+
+
+@pytest.mark.parametrize("http", [False, True])
+def test_set_time_without_the_driver_stopped_is_refused_and_nothing_is_sent(http):
+    with FakeHesai(http=http) as fake:
+        for source in ("gps", "ptp"):
+            answer, status = run(fake, "set-time", "--ip", A, "--source", source, expect="refused")
+            assert status == 1 and "--driver-stopped" in answer["message"] and answer["changed"] == []
+        assert fake.ptc_sessions == 0 and fake.codes == [] and fake.queries == [] and fake.clock_source == 0
+        assert answer["sessions"] == {"ptc": 0, "http": 0, "max_concurrent": 0}
+
+
+def test_set_time_dry_run_over_ptc_needs_the_driver_stopped_and_over_http_does_not():
+    with FakeHesai() as fake:
+        answer, _ = run(fake, "set-time", "--ip", A, "--source", "ptp", "--dry-run", expect="refused")  # the read is a PTC session
+        assert "--driver-stopped" in answer["message"] and fake.ptc_sessions == 0
+    with FakeHesai(http=True) as fake:
+        run(fake, "set-time", "--ip", A, "--source", "ptp", "--dry-run", expect="changes")
+        assert fake.ptc_sessions == 0 and writes(fake) == ([], [])
+
+
+def test_set_time_on_a_sensor_that_shows_no_clock_source_is_unsupported():
+    with FakeHesai(http=True, http_clock=False) as fake:
+        for flags in ((), ("--dry-run",)):
+            answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", *flags, "--driver-stopped", expect="unsupported")
+            assert status == 3 and answer["changed"] == [] and [u["setting"] for u in answer["unsupported"]] == ["ptp.clock_source"]
+            assert answer["before"]["ptp"]["clock_source"] is None and answer["wanted"] is None
+        assert http_writes(fake) == [] and fake.ptc_sessions == 0 and fake.clock_source == 0
+
+
+def test_set_time_that_the_sensor_does_not_take_is_unverified():
+    with FakeHesai(deaf=(0x1F,)) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--verify-timeout", "0.3", "--driver-stopped", expect="unverified")
+        assert status == 5 and answer["verified"] is False and answer["answers_at"] == A and "ptp.clock_source" in answer["message"]
+        assert answer["after"]["ptp"]["clock_source"] == "gps" and fake.codes.count(0x1F) == 1 and answer["sessions"]["ptc"] == 1
+    with FakeHesai(http=True, deaf=("http:clock_source",)) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--verify-timeout", "0.3", "--driver-stopped", expect="unverified")
+        assert status == 5 and answer["verified"] is False and answer["answers_at"] == A and "ptp.clock_source" in answer["message"]
+        assert answer["after"]["ptp"]["clock_source"] == "gps" and len(http_writes(fake)) == 1 and fake.ptc_sessions == 0
+
+
+def test_set_time_that_the_sensor_refuses_is_failed():
+    with FakeHesai(refuse={0x1F: 1}) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--driver-stopped", expect="failed")
+        assert status == 1 and "0x1f" in answer["message"] and "invalid input parameter" in answer["message"] and fake.clock_source == 0
+    with FakeHesai(http=True, http_refuse=("clock_source",)) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--driver-stopped", expect="failed")
+        assert status == 1 and "clock_source" in answer["message"] and fake.clock_source == 0 and fake.ptc_sessions == 0
+
+
+def test_set_time_on_a_sensor_that_vanishes_after_the_write_is_unverified():
+    with FakeHesai(vanish=0x1F) as fake:
+        answer, status = run(fake, "set-time", "--ip", A, "--source", "ptp", "--verify-timeout", "0.3", "--driver-stopped", expect="unverified")
+        assert status == 5 and fake.codes.count(0x1F) == 1
+
+
+def test_set_time_uses_at_most_one_ptc_session_and_none_on_an_http_sensor():
+    with FakeHesai() as fake:
+        for source in ("ptp", "ptp", "gps"):
+            answer, _ = run(fake, "set-time", "--ip", A, "--source", source, "--driver-stopped")
+            assert answer["sessions"] == {"ptc": 1, "http": 1, "max_concurrent": 1}  # one HTTP try, refused; one PTC session
+        assert fake.ptc_sessions == 3 and fake.max_open == 1
+        answer, _ = run(fake, "set-time", "--ip", A, "--source", "ptp", "--driver-stopped", "--channel", "ptc", expect="set")
+        assert answer["sessions"] == {"ptc": 1, "http": 0, "max_concurrent": 1}
+    with FakeHesai(http=True) as fake:
+        for source in ("ptp", "gps"):
+            answer, _ = run(fake, "set-time", "--ip", A, "--source", source, "--driver-stopped", expect="set")
+            assert answer["sessions"]["ptc"] == 0 and answer["sessions"]["max_concurrent"] == 0
+        assert fake.ptc_sessions == 0
+
+
+def test_set_time_warns_when_the_source_before_is_one_it_cannot_put_back():
+    for http in (False, True):
+        with FakeHesai(http=http) as fake:
+            fake.clock_source = 2
+            answer, _ = run(fake, "set-time", "--ip", A, "--source", "gps", "--dry-run", "--driver-stopped", expect="changes")
+            assert answer["before"]["ptp"]["clock_source"] == "unknown(2)" and any("unknown(2)" in w for w in answer["warnings"])
+            assert writes(fake) == ([], [])
+
+
+def test_set_time_takes_only_gps_or_ptp_and_none_of_set_ptps_options():
+    with FakeHesai(http=True) as fake:
+        for words in (["--source", "ntp"], ["--source", "host"], [], ["--source", "ptp", "--domain", "3"],
+                      ["--source", "ptp", "--transport", "L2"], ["--source", "gps", "--source-x", "1"]):
+            answer, status = run(fake, "set-time", "--ip", A, *words, "--driver-stopped", expect="refused")
+            assert status == 1 and answer["message"].startswith("usage:")
+        assert fake.queries == [] and fake.ptc_sessions == 0
+
+
+def test_set_time_is_beside_the_interface_and_the_never_send_table_is_as_it_was():
+    assert "set-time" not in sensor_tool.COMMANDS and "set-time" not in sensor_tool.STEP and sensor_tool.INTERFACE == 1
+    assert sensor_tool.SOURCES == {"gps": 0, "ptp": 1}
+    assert sensor_tool.PTC_NEVER[0x25] == "factory reset" and sensor_tool.PTC_NEVER[0x83] == "firmware upgrade"
+    assert 0x1F in sensor_tool.PTC_WRITES and 0x1F not in sensor_tool.PTC_NEVER
+
+
 # --- the program ------------------------------------------------------------------------------------
 
 
 def test_it_prints_one_json_object_also_for_a_usage_error():
     for argv in (["set-net", "--ip", "1.2.3.4"], ["probe", "--ip", "not-an-address"], ["format-disk"], [],
-                 ["set-ptp", "--ip", "1.2.3.4", "--transport", "carrier-pigeon"], ["probe", "--ip", "1.2.3.4", "--help"]):
+                 ["set-ptp", "--ip", "1.2.3.4", "--transport", "carrier-pigeon"], ["probe", "--ip", "1.2.3.4", "--help"],
+                 ["set-time", "--ip", "1.2.3.4"], ["set-time", "--ip", "1.2.3.4", "--source", "ntp", "--driver-stopped"],
+                 ["set-time", "--source", "gps"], ["set-time", "--ip", "1.2.3.4", "--source", "gps", "--domain", "3"]):
         done = subprocess.run([sys.executable, "-I", str(TOOL), *argv], capture_output=True, text=True, timeout=30)
         answer = json.loads(done.stdout)
         assert done.returncode == 1 and answer["outcome"] == "refused" and answer["exit_code"] == 1 and set(answer) == KEYS

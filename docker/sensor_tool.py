@@ -7,6 +7,7 @@
     sensor-tool set-dest --ip A --dest-ip H --data-port P [--dry-run] [--verify-timeout S] --driver-stopped
     sensor-tool set-ptp  --ip A --transport L2|UDPv4 --domain N --delay-mechanism E2E|P2P --timescale UTC|TAI
                          [--profile 1588v2] [--clock-source ptp] [--dry-run] [--verify-timeout S] --driver-stopped
+    sensor-tool set-time --ip A --source gps|ptp [--model M] [--dry-run] [--verify-timeout S] --driver-stopped
 
 It prints exactly one JSON object, also for a usage error, and exits 0 (reported, set, unchanged),
 2 (changes: a dry run that would change the sensor), 1 (refused, failed, no-answer), 3 (unsupported)
@@ -21,8 +22,8 @@ The rules it keeps (tests/unit/test_sensor_tool.py has a test for each):
 - Every write needs `--driver-stopped`, and so does every PTC session: the driver holds one, and
   extra PTC sessions to an XT32 dropped its Ethernet link in the fleet.
 - HTTP first. A sensor that answers `pandar.cgi` (the XT32 class) is read over HTTP alone, with
-  the driver running; `set-ptp` on it is HTTP alone. PTC is used only for what HTTP does not
-  give: at most one PTC session at a time, and on an HTTP sensor at most one per run.
+  the driver running; `set-ptp` and `set-time` on it are HTTP alone. PTC is used only for what
+  HTTP does not give: at most one PTC session at a time, and on an HTTP sensor at most one per run.
 - A set command reads first, changes only what differs, reads back, and is idempotent.
 - What cannot be set is said in `unsupported`, never skipped silently.
 
@@ -46,6 +47,22 @@ Where each fact comes from:
   hesaitechnology.github.io/dev/docs/how_to_guides/HTTP_api.
 - No HTTP key for a sensor's address or its destination is in any of these sources, so `set-net`
   and `set-dest` use PTC, also on an XT32. A guessed key is never tried.
+
+set-time (a command beside interface version 1, with the same answer and the same rules): the
+clock source alone, `gps` or `ptp`, so that a clock source this tool changed can be put back from
+the unit. It writes what set-ptp writes for the clock source and nothing else: the PTP profile,
+transport, domain and intervals are left as they are.
+
+- A sensor that answers `pandar.cgi`: `action=set&object=lidar&key=clock_source&value=0|1`
+  (0 GPS, 1 PTP: the fleet's PTP script, run_ptp4l.sh, "Hesai normalisation"), read back from
+  `lidar_config` ClockSource. HTTP alone, never a PTC session; like every write it needs
+  `--driver-stopped`, as set-ptp does over HTTP.
+- Any other: PTC 0x1f with one byte, 0 GPS or 1 PTP (nebula set_clock_source,
+  g_hesai_lidar_gps_clock_source and g_hesai_lidar_ptp_clock_source, at the commit named above),
+  read back from byte 29 of the configuration (0x08), in the one PTC session of the run.
+- A sensor whose `lidar_config` shows no ClockSource is `unsupported`, and nothing is written.
+- A clock source that reads as neither (`unknown(N)`) can be changed, and the answer warns that
+  set-time cannot put that value back.
 
 Not possible, or not known: peer-to-peer delay (said as unsupported); the timescale is the
 grandmaster's and is not a sensor setting. The netmask and the gateway are read over PTC only.
@@ -361,6 +378,7 @@ PTC_ERRORS = {1: "invalid input parameter", 2: "server connection failed", 3: "i
 NETWORK = {0: "UDPv4", 1: "L2"}
 PROFILE = {0: "1588v2", 1: "802.1AS", 2: "802.1AS automotive", 3: "802.1AS AUTOSAR"}
 CLOCK = {0: "gps", 1: "ptp"}  # nebula g_hesai_lidar_gps_clock_source / _ptp_clock_source; the fleet's PTP script
+SOURCES = {name: number for number, name in CLOCK.items()}  # what set-time writes: PTC 0x1F's byte, HTTP clock_source's value
 PORT_STATE = {1: "initializing", 2: "faulty", 3: "disabled", 4: "listening", 5: "pre-master", 6: "master", 7: "passive",
               8: "uncalibrated", 9: "slave"}  # IEEE 1588 port states, as 0x06 type 1 gives them (nebula HesaiPtpDiagStatus)
 # Models whose 0x24 takes a reserved byte after the three intervals (nebula set_ptp_config, "is_new_gen"),
@@ -848,6 +866,102 @@ def set_ptp_http(run: Run, wanted: dict) -> None:
     finish(run, "ptp", wanted, after, good, ip)
 
 
+def set_time(run: Run) -> None:
+    """The clock source alone, GPS or PTP: what set-ptp writes for it, and nothing else of PTP."""
+    args, ip = run.args, run.args.ip
+    wanted = {"clock_source": args.source}
+    state, info = blank_state(), http_info(run, ip)
+    if info is not None:
+        run.out["identity"] = http_identity(info)
+        return set_time_http(run, wanted, state)
+    with ptc_session(run, ip, "the clock source of a sensor without the HTTP interface") as session:
+        run.out["identity"] = ptc_identity(session)
+        ptc_ptp(run, session, state, ptc_config(session))
+        state["channel"] = "ptc"
+        settle_time(run, wanted, state)
+        try:
+            # nebula set_clock_source: one byte, g_hesai_lidar_gps_clock_source 0 or g_hesai_lidar_ptp_clock_source 1
+            Writer(run).ptc(session, 0x1F, bytes([SOURCES[args.source]]))
+        except PtcRefused as exc:
+            raise Stop("failed", str(exc)) from None
+
+        def read():
+            ptc_ptp(run, session, state, ptc_config(session))
+            return state
+        after, good = await_state(time.monotonic() + args.verify_timeout, read, lambda s: not differing("ptp", wanted, s["ptp"]))
+    finish(run, "ptp", wanted, after, good, ip)
+
+
+def set_time_http(run: Run, wanted: dict, state: dict) -> None:
+    """The clock source of a sensor with the HTTP interface: HTTP only, never a PTC session."""
+    args, ip = run.args, run.args.ip
+    http_read(run, ip, state)
+    if state["ptp"]["clock_source"] is None:
+        run.out["before"] = public(state)
+        run.cannot("ptp.clock_source", "this sensor's lidar_config shows no ClockSource; it was not written")
+        raise Stop("unsupported", "the clock source of this sensor cannot be set by this tool; nothing was sent")
+    settle_time(run, wanted, state)
+    Writer(run).http(ip, "clock_source", str(SOURCES[args.source]))  # the fleet's PTP script: 0 GPS, 1 PTP
+
+    def read():
+        try:
+            http_read(run, ip, state)
+        except NoAnswer:
+            return None
+        return state
+    after, good = await_state(time.monotonic() + args.verify_timeout, read, lambda s: not differing("ptp", wanted, s["ptp"]))
+    finish(run, "ptp", wanted, after, good, ip)
+
+
+def settle_time(run: Run, wanted: dict, state: dict) -> None:
+    """`settle` for set-time, and a word when the source before is one set-time could not put back."""
+    before = state["ptp"]["clock_source"]
+    if before not in SOURCES:
+        run.warn(f"the clock source before is {before}, which set-time cannot put back: it sets only {' or '.join(SOURCES)}")
+    settle(run, "ptp", wanted, state)
+
+
+def parse_set_time(argv: list) -> argparse.Namespace:
+    """set-time's arguments: the common ones of interface version 1, and the source."""
+    parser = _Parser(prog="sensor-tool set-time", add_help=False, allow_abbrev=False)
+    parser.add_argument("--ip", type=ipv4, required=True)
+    parser.add_argument("--model", default="")
+    parser.add_argument("--dev-port", type=number(1, 65535), default=None)
+    parser.add_argument("--timeout", type=seconds, default=5.0)
+    parser.add_argument("--driver-stopped", action="store_true")
+    parser.add_argument("--source", choices=tuple(SOURCES), required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--verify-timeout", type=seconds, default=60.0)
+    _extra(parser, "set-time")
+    args = parser.parse_args(argv)
+    args.command, args.writes = "set-time", not args.dry_run
+    return args
+
+
+def run_set_time(argv: list, sessions: Sessions, stdout=None) -> int:
+    """run_tool for set-time, which is not a command of interface version 1: the same answer, the same rules."""
+    out = blank(VENDOR)
+    out["command"] = "set-time"
+    try:
+        args = parse_set_time(argv)
+        out["ip"] = args.ip
+        if args.writes and not args.driver_stopped:
+            raise Stop("refused", "set-time writes to the sensor and needs --driver-stopped; nothing was sent")
+        set_time(Run(args, out, sessions))
+        raise RuntimeError("the command ended without an outcome")
+    except Stop as stop:
+        out["outcome"], out["message"] = stop.outcome, stop.message
+    except NoAnswer as exc:  # after a change was sent, silence is "not read back", not "nothing there"
+        out["outcome"], out["message"] = "unverified" if out.get("_wrote") else "no-answer", str(exc)
+    except Exception as exc:  # noqa: BLE001 - the answer is always one JSON object
+        out["outcome"] = "unverified" if out.get("_wrote") else "failed"
+        out["message"] = f"{type(exc).__name__}: {exc}"
+    out.pop("_wrote", None)
+    out["exit_code"], out["sessions"] = EXIT[out["outcome"]], sessions.report()
+    print(json.dumps(out), file=stdout or sys.stdout, flush=True)
+    return out["exit_code"]
+
+
 def set_net(run: Run) -> None:
     """The address, netmask and gateway: PTC 0x21. No HTTP key for them is in any source, so this is
     the one PTC session of an HTTP sensor too."""
@@ -995,7 +1109,11 @@ HANDLERS = {"probe": probe, "get-net": get_net, "set-net": set_net, "set-dest": 
 
 
 def main(argv=None, stdout=None) -> int:
-    return run_tool(argv, VENDOR, Sessions(("ptc",), ("http",)), HANDLERS, _extra, stdout)
+    words = list(sys.argv[1:] if argv is None else argv)
+    sessions = Sessions(("ptc",), ("http",))
+    if words[:1] == ["set-time"]:
+        return run_set_time(words[1:], sessions, stdout)
+    return run_tool(words, VENDOR, sessions, HANDLERS, _extra, stdout)
 
 
 if __name__ == "__main__":
