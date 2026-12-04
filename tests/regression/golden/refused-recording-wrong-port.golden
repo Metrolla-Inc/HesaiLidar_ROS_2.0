@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+hesai-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/xt32-2369.pcap' has no UDP packet to DATA_PORT 2368 (30 packets read); the UDP destination ports it holds: 2369 (30 packets). Accepted: set DATA_PORT to the port the sensor sent its data to

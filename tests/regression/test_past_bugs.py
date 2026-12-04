@@ -8,6 +8,13 @@
 3. The per-model configurations name calibration files under /hesai_ws/src/driver/..., a path
    that does not exist in the image (the SDK is at /hesai_ws/src/src/driver/...), so the SDK ran
    without its firetime correction and only logged "Open firetime file failed".
+5. Recording playback (RECORDING_FILE, v2.0.10-metrolla.4) must not change legacy mode: the
+   RECORDING_* variables reach a legacy container exactly as any variable the v1.0.5 entrypoint
+   does not know (passed through to the node's environment, nothing else).
+6. The SDK's pcap reader fails quietly: a file it cannot open or read gives a running node with
+   no cloud ("open pcap file error" / "Not a valid .pcap file" in its log), and a last record cut
+   short makes it stop for ever without ending or looping. The driver is never started on such a
+   file: the contract refuses first.
 """
 
 from __future__ import annotations
@@ -128,3 +135,56 @@ def test_bug4_sigterm_stops_the_node_cleanly():
     src = (Path(__file__).resolve().parents[2] / "node" / "hesai_ros_driver_node.cc").read_text()
     term = src.index("signal(SIGTERM, sigHandler);")
     assert src.index("signal(SIGINT, sigHandler);") < term < src.index("rclcpp::init(argc, argv);")
+
+
+def test_bug5_recording_variables_in_legacy_mode_are_passed_through_like_any_unknown_variable():
+    env, argv = read_case(LEGACY / "cases" / "partner1-dev-xt32.env")
+    with_vars = dict(env, RECORDING_FILE="/var/lib/metrolla/recordings/xt32.pcap",
+                     RECORDING_FORMAT="pcapng", RECORDING_LOOP="0",
+                     RECORDING_METADATA="/var/lib/metrolla/recordings/xt32.csv",
+                     SOME_UNKNOWN_VARIABLE="1")
+    for script in (LEGACY / "entrypoint-v1.0.5.sh", REPO / "entrypoint.sh"):
+        plain, extra = run(script, env, argv), run(script, with_vars, argv)
+        added = {k: v for k, v in extra["exec"]["env"].items() if k not in plain["exec"]["env"]}
+        assert added == {k: with_vars[k] for k in ("RECORDING_FILE", "RECORDING_FORMAT", "RECORDING_LOOP",
+                                                   "RECORDING_METADATA", "SOME_UNKNOWN_VARIABLE")}
+        extra["exec"]["env"] = {k: v for k, v in extra["exec"]["env"].items() if k not in added}
+        assert extra == plain, script.name
+        assert extra["exec"]["argv"] == ["ros2", "launch", "hesai_ros_driver", "start.py"]
+
+
+@pytest.mark.parametrize("name,how", [
+    ("missing.pcap", None),
+    ("unreadable.pcap", "chmod"),
+    ("xt32.pcapng", "pcapng"),
+    ("xt32-ns.pcap", "pcap-ns"),
+    ("xt32-cut.pcap", "cut"),
+    ("dir.pcap", "dir"),
+])
+def test_bug6_the_driver_never_starts_on_a_file_it_cannot_read(name, how, monkeypatch, tmp_path, capsys,
+                                                                needs_sdk):
+    import os
+
+    import xt32_pcap
+    rec = tmp_path / "recordings"
+    rec.mkdir()
+    if how == "chmod":
+        if os.getuid() == 0:
+            pytest.skip("root reads any file")
+        xt32_pcap.write_pcap(rec / name, 30)
+        (rec / name).chmod(0)
+    elif how == "dir":
+        (rec / name).mkdir()
+    elif how in ("pcapng", "pcap-ns"):
+        xt32_pcap.write_pcap(rec / name, 30, fmt=how)
+    elif how == "cut":
+        xt32_pcap.write_pcap(rec / name, 30, cut=True)
+    monkeypatch.setattr(h, "RECORDINGS_FS_ROOT", str(rec) + "/")
+    calls = []
+    monkeypatch.setattr(h.os, "execve", lambda path, argv, envp: calls.append(argv))
+    env = {"METROLLA_DRIVER_CONTRACT": "1", "LIDAR_MODEL": "xt32", "RECORDING_FILE": h.RECORDINGS_DIR + name,
+           "RECORDING_FORMAT": "pcap", "HESAI_RUN_DIR": str(tmp_path / "run"), "ROS_HOME": str(tmp_path)}
+    assert h.main(["run"], env) == 1
+    assert calls == []
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line.startswith(f"hesai-driver: refusing to start: RECORDING_FILE='{h.RECORDINGS_DIR}{name}'")

@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+hesai-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/xt32-two-sensors.pcap' also holds Hesai point-cloud packets to other UDP ports: 2369 (15 packets). The driver reads every UDP packet of a file whatever its port, so they would be decoded into this sensor's clouds; accepted: a recording of one sensor's data. Cut it on the host: tcpdump -r IN -w OUT 'udp dst port 2368'
