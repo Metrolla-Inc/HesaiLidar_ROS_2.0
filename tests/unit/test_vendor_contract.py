@@ -110,3 +110,92 @@ def test_the_model_configs_name_an_sdk_path_that_is_not_in_the_image():
 def test_the_cmake_install_ships_config():
     ros2 = CMAKE[CMAKE.index("#Ros2#"):]
     assert re.search(r"install\(DIRECTORY\s+launch\s+rviz\s+config\s+DESTINATION share/\$\{PROJECT_NAME\}\)", ros2)
+
+
+# ---- recording playback (RECORDING_FILE): what the SDK does with a pcap source ----
+
+SDK = REPO / "src/driver/HesaiLidar_SDK_2.0/libhesai"
+
+
+def sdk(path: str) -> str:
+    return (SDK / path).read_text()
+
+
+def test_the_pcap_keys_are_read_only_for_source_type_2():
+    block = YAML_READER.split("else if (source_type == 2) {", 1)[1].split("else if (source_type == 3)", 1)[0]
+    keys = set(re.findall(r'driver_config\["pcap_type"\], "([a-z_]+)"', block))
+    assert keys == {"pcap_path", "correction_file_path", "firetimes_path", "pcap_play_synchronization",
+                    "pcap_play_in_loop"}
+    # use_ptc_connected, udp_port, device_ip_address are read in the source_type 1 block only.
+    assert "use_ptc_connected" not in block and "udp_port" not in block
+
+
+def test_a_pcap_source_opens_no_socket_and_no_ptc(needs_sdk):
+    lidar = sdk("Lidar/lidar.cc")
+    pcap = lidar.split("if (param.input_param.source_type == DATA_FROM_PCAP) {", 1)[1].split("else if", 1)[0]
+    assert "PcapSource" in pcap and "SocketSource" not in pcap
+    # PTC client, SOME/IP and the fault-message socket are made for DATA_FROM_LIDAR only.
+    assert re.search(r"if \(param\.input_param\.source_type == DATA_FROM_LIDAR\) \{\s*ptc_client_ = "
+                     r"std::make_shared<PtcClient>", lidar)
+    assert "param.input_param.source_type == DATA_FROM_LIDAR && param.input_param.use_someip" in lidar
+    # From a pcap, the correction and firetimes come from the files only.
+    case = lidar.split("case DATA_FROM_PCAP: {", 1)[1].split("} break;", 1)[0]
+    assert case.split() == ["LoadCorrectionFile(param.input_param.correction_file_path);",
+                            "LoadFiretimesFile(param.input_param.firetimes_path);"]
+    ros2 = (REPO / "src/manager/source_driver_ros2.hpp").read_text()
+    assert ros2.count("if (driver_param.input_param.source_type == DATA_FROM_LIDAR) {") == 2  # PTP, correction
+
+
+def test_the_pcap_reader_is_what_the_check_assumes(needs_sdk):
+    src = sdk("Source/src/pcap_source.cc")
+    assert "static constexpr uint32_t pcap_magic_number = 0xa1b2c3d4;" in src
+    assert "if (pcap_header_.magic_number != pcap_magic_number)" in src
+    assert "linktype" not in src.split("bool PcapSource::Open()", 1)[1]  # the link type is never read
+    # No destination-port filter: distinationPort() is defined and never called.
+    every = "\n".join(p.read_text(errors="replace") for p in SDK.rglob("*.c*"))
+    every += "\n".join(p.read_text(errors="replace") for p in (REPO / "src" / "manager").glob("*"))
+    assert every.count("distinationPort()") == 1
+    assert "static const uint16_t kBufSize = 3000;" in sdk("Common/include/inner_com.h")
+    assert h.SDK_BUF == 3000
+    # Loop: rewind to just after the header at the end of the file; else the play ends.
+    assert re.search(r"if\(_p->eof\(\)\) \{\s*if \(is_loop\) \{\s*_p->fpos\(begin_pos\);", src)
+
+
+def test_pacing_uses_the_packets_own_time(needs_sdk):
+    parser = sdk("UdpParser/udp_parser.cc")
+    assert "source_type_ == DATA_FROM_PCAP && frame.fParam.pcap_time_synchronization == true" in parser
+    assert "uint64_t sensor_timestamp = frame.frame_end_timestamp * kMicrosecondToSecond;" in parser
+    # With use_timestamp_type 1 the "sensor" time is the receive time, so pacing has nothing to do.
+    xt = sdk("UdpParser/src/udp6_1_parser.cc")
+    assert "frame.packetData[packet_index_use].t.sensor_timestamp = udpPacket.recv_timestamp;" in xt
+
+
+def test_the_vendor_node_ends_with_the_pcap_unless_metrolla_recording_is_set():
+    node = NODE_CC
+    assert "while (!demo_ptr->IsPlayEnded() && sig_recv == false)" in node
+    manager = (REPO / "src/manager/node_manager.cc").read_text()
+    assert "pcap(s) end, we will close the node(s)" in manager
+
+
+def test_the_decoder_is_chosen_from_the_packets(needs_sdk):
+    parser = sdk("UdpParser/udp_parser.cc")
+    found = set(re.findall(r"case (\d+):", parser.split("void UdpParser<T_Point>::CreatGeneralParser(const UdpPacket& packet)", 1)[1]
+                           .split("void UdpParser<T_Point>::CreatGeneralParser(const std::string", 1)[0]))
+    assert {"1", "3", "4", "6", "7", "8"} <= found
+    for size in ("PKT_SIZE_40P (1262)", "PKT_SIZE_AC (1256)"):
+        assert size in sdk("UdpProtocol/udp_protocol_p40.h")
+    for size in ("PKT_SIZE_64_B6 (1194)", "PKT_SIZE_20_B7 (1388)"):
+        assert size in sdk("UdpProtocol/udp_protocol_p64.h")
+    assert {d.split(" ")[0] for d in h.DECODERS} == {"1.4", "1.8", "3.1", "3.2", "4.1", "4.3", "4.7", "6.1",
+                                                     "7.2", "Pandar40", "Pandar64"}
+
+
+def test_the_sdks_pacing_loses_every_other_sleep(needs_sdk):
+    """Why the Metrolla cloud callback paces a recording itself (recording_state.hpp): the SDK
+    stores the host time of a window before sleeping, so the next window counts that sleep against
+    itself and sleeps nothing; a file plays at about twice real time. If the vendor fixes this,
+    this test fails and the extra pacing can be reviewed."""
+    parser = sdk("UdpParser/udp_parser.cc")
+    window = parser.split("if (packet_count_ >= kPcapPlaySynchronizationCount) {", 1)[1].split("}\n      }", 1)[0]
+    assert window.index("last_host_timestamp_ = frame.host_timestamp;") < \
+        window.index("std::this_thread::sleep_for(std::chrono::microseconds(reset_time));")

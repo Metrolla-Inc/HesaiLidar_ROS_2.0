@@ -29,7 +29,9 @@
  */
 
 #include "manager/node_manager.h"
+#include "manager/recording_state.hpp"
 #include <signal.h>
+#include <cstdlib>
 #include <iostream>
 #include "Version.h"
 #ifdef ROS_FOUND
@@ -88,6 +90,9 @@ int main(int argc, char** argv)
   // workaround to get config_path from ros parameter
   auto node = rclcpp::Node::make_shared("hesai_ros_driver_node");
   std::string path = node->declare_parameter<std::string>("config_path", "");
+  // Metrolla: recording playback (RECORDING_FILE, docker/hesai_env.py sets these).
+  const bool metrolla_recording = node->declare_parameter<bool>("metrolla_recording", false);
+  const std::string recording_state_file = node->declare_parameter<std::string>("recording_state_file", "");
   node.reset();
   if (!path.empty())
   {
@@ -100,6 +105,36 @@ int main(int argc, char** argv)
   std::shared_ptr<NodeManager> demo_ptr = std::make_shared<NodeManager>();
   demo_ptr->Init(config);
   demo_ptr->Start();
+#ifdef ROS2_FOUND
+  // Metrolla: with a recording the node never ends by itself. After a single play
+  // (RECORDING_LOOP=0) it logs one line, writes the "ended" state and stays up publishing nothing,
+  // so a restart policy cannot replay the file by accident. Loops are counted from the clouds
+  // (manager/recording_state.hpp). Without metrolla_recording the vendor loop below runs as before.
+  if (metrolla_recording) {
+    auto& state = metrolla::RecordingState::Get();
+    const char* started_at = std::getenv("METROLLA_RECORDING_STARTED_AT");
+    state.Configure(recording_state_file, started_at ? started_at : "");
+    bool ended = false;
+    while (sig_recv == false) {
+      if (!ended) {
+        bool all_ended = !demo_ptr->GetSourcesDriver().empty();
+        for (auto& source : demo_ptr->GetSourcesDriver()) {
+          auto* lidar = source->driver_ptr_ ? source->driver_ptr_->lidar_ptr_ : nullptr;
+          all_ended = all_ended && lidar != nullptr && lidar->IsPlayEnded();
+        }
+        if (all_ended) {
+          ended = true;
+          state.End();
+          std::cerr << "recording ended (played once)" << std::endl;
+        }
+      }
+      state.Poll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    demo_ptr->Stop();
+    return 0;
+  }
+#endif
   // you can chose [!demo_ptr->IsPlayEnded()] or [1] 
   // If you chose !demo_ptr->IsPlayEnded(), ROS node will end with the end of the PCAP.
   // If you select 1, the ROS node does not end with the end of the PCAP.

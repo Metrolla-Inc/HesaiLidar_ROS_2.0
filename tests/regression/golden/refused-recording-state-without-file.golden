@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+hesai-driver: refusing to start: RECORDING_STATE_FILE='/run/metrolla/recording-state/east.json' is set without RECORDING_FILE; accepted: unset, or together with RECORDING_FILE

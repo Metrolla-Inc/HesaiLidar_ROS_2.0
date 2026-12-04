@@ -1,0 +1,4 @@
+exit 1
+--- stdout
+--- stderr
+hesai-driver: refusing to start: RECORDING_METADATA is not set; LIDAR_MODEL='jt128' has no angle-correction file in this image (config/JT128.yaml names none; live, the driver reads the sensor's own over PTC, which a recording cannot); accepted with RECORDING_FILE: the sensor's own angle-correction file under /var/lib/metrolla/recordings/
