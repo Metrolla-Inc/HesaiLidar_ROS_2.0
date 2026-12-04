@@ -8,7 +8,7 @@ image for amd64 and arm64 on every pull request, without pushing.
 |---|---|---|---|---|
 | unit | `unit` | `tests/unit`: the environment contract (every accepted value, every refusal and its message, `run`/`check`/`selfcheck`), the contract against the C++ and CMake it relies on (`test_vendor_contract.py`, including the "node ignores the rendered config" mechanism), the synthetic XT32 against the SDK's protocol header, the recorded JT16 cloud layout; `sensor-tool` against a fake sensor (PTC and HTTP on loopback: reads send no write, every write needs `--driver-stopped`, never two PTC sessions, each outcome and exit code; `set-time` both ways on both channels); no customer-name list is tracked and `.dockerignore` keeps `.ci/` out of the image (`test_no_name_list.py`; customer-name checks run on the maintainers' machines before a push, no list is kept in this repository); `tests/legacy`; shellcheck; hadolint | Python, pytest, pyyaml, the SDK submodule | seconds |
 | regression | `regression` | `tests/legacy` (fleet environments → the v1.0.5 entrypoint's goldens), `tests/regression` (contract renders and refusal messages → goldens; past bugs) | Python, pytest, pyyaml, the SDK submodule | seconds |
-| smoke | `smoke` | build the image (amd64), `docker/smoke/smoke.sh`: legacy fleet environments in the real image, contract refusals, and a contract run with a synthetic PandarXT-32 | Docker, sudo (one loopback address) | ~20-40 min cold |
+| smoke | `smoke` | build the image (amd64), `docker/smoke/smoke.sh`: legacy fleet environments in the real image, contract refusals, a contract run with a synthetic PandarXT-32, and recording playback of the same packets from a pcap (`--network none`, loop, single play, state file, pcapng refused) | Docker, sudo (one loopback address) | ~20-40 min cold |
 
 Run locally:
 
@@ -55,6 +55,27 @@ the diff.
 2. An unknown `LIDAR_MODEL` became PandarXT-16 (300 random names: never a fallback).
 3. Calibration paths that do not exist in the image (every rendered path exists; a missing
    firetime file refuses to start instead of the SDK's log line).
+4. SIGTERM did not stop the node.
+5. `RECORDING_*` in legacy mode: passed through exactly like any variable the v1.0.5 entrypoint
+   does not know (and a legacy golden, `partner1-dev-xt32-recording-vars`).
+6. The driver never starts on a recording it cannot read (missing, unreadable, pcapng,
+   nanosecond, a last record cut short, a directory): the contract refuses before exec.
+
+## Recording playback tests
+
+- `tests/unit/test_recording.py`: every `RECORDING_*` variable and combination, the render
+  (`source_type 2`, `pcap_type`, same topic/frame/namespace as live), the pcap check on tiny pcaps
+  built in the test (`docker/smoke/xt32_pcap.py`: header, link type, ports, VLAN, IPv6, fragments,
+  options, snap length, cut-short last record, protocol against the model, the 64 MiB bound), the
+  angle-correction check (CSV, AT128 binary, the image's own files pinned), the state file
+  (path rules, atomic write, refusal when the directory is not writable), `check`/`run`.
+- `tests/unit/test_recording_state.py`: the node's state writer (`src/manager/recording_state.hpp`)
+  compiled with the runner's `g++` and driven without ROS (loops, once a second, `ended`, atomic).
+- `tests/unit/test_vendor_contract.py`: the SDK facts the check relies on, read as text.
+- `tests/regression/cases/recording-*` and `refused-recording-*`: goldens of `check` with the
+  synthetic recordings (built by the test; the smoke tier mounts the same files in the image).
+- No recording is kept in the repository: every pcap is written by `xt32_pcap.py`, the same bytes
+  every time.
 
 ## What the smoke test does with packets
 
