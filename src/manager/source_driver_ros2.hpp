@@ -47,6 +47,7 @@
 #include <functional>
 #include <boost/thread.hpp>
 #include "source_drive_common.hpp"
+#include "recording_state.hpp"
 
 class SourceDriver
 {
@@ -191,7 +192,12 @@ inline void SourceDriver::Init(const YAML::Node& config)
   driver_ptr_.reset(new HesaiLidarSdk<LidarPointXYZIRT>());
   driver_param.decoder_param.enable_parser_thread = true;
   if (driver_param.input_param.send_point_cloud_ros) {
-    driver_ptr_->RegRecvCallback([this](const hesai::lidar::LidarDecodedFrame<hesai::lidar::LidarPointXYZIRT>& frame) {  
+    // Metrolla: from a pcap file, each cloud's start time goes to the recording state (a step back
+    // is a rewind of the file) and the cloud is held until its recorded time (the SDK's own pacing
+    // plays a file at about twice its speed), manager/recording_state.hpp.
+    const bool from_pcap = driver_param.input_param.source_type == DATA_FROM_PCAP;
+    driver_ptr_->RegRecvCallback([this, from_pcap](const hesai::lidar::LidarDecodedFrame<hesai::lidar::LidarPointXYZIRT>& frame) {  
+      if (from_pcap) metrolla::RecordingState::Get().OnFrame(frame.frame_start_timestamp);
       this->SendPointCloud(frame);  
     });  
   }
