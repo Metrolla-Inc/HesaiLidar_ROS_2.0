@@ -7,7 +7,10 @@ synthetic sensor's minimum and maximum range (2.000-7.156 m, small tolerance for
 firetime corrections, which move azimuth and elevation, not range). Prints a JSON summary and
 exits 0 on success, 1 otherwise.
 
-Usage: check_cloud.py TOPIC FRAME [--clouds 3] [--min-points 60000] [--timeout 60]
+With --max-rate HZ it also requires the clouds to arrive no faster than HZ (a recording must be
+played at its own pace, 10 Hz for the synthetic sensor, not as fast as the host can).
+
+Usage: check_cloud.py TOPIC FRAME [--clouds 3] [--min-points 60000] [--timeout 60] [--max-rate HZ]
 """
 
 from __future__ import annotations
@@ -63,11 +66,18 @@ def main() -> int:
     ap.add_argument("--clouds", type=int, default=3)
     ap.add_argument("--min-points", type=int, default=60000)
     ap.add_argument("--timeout", type=float, default=60.0)
+    ap.add_argument("--max-rate", type=float)
     a = ap.parse_args()
     got: list[PointCloud2] = []
+    arrived: list[float] = []
+
+    def received(m: PointCloud2) -> None:
+        got.append(m)
+        arrived.append(time.monotonic())
+
     rclpy.init()
     node = rclpy.create_node("hesai_smoke_check")
-    node.create_subscription(PointCloud2, a.topic, got.append,
+    node.create_subscription(PointCloud2, a.topic, received,
                              QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
     t0 = time.monotonic()
     while len(got) < a.clouds + 1 and time.monotonic() - t0 < a.timeout:
@@ -89,7 +99,12 @@ def main() -> int:
             problems.append(f"{c['out_of_range']} points outside {MIN_RANGE_M}-{MAX_RANGE_M} m")
         if c["rings"] != list(range(32)):
             problems.append(f"rings {c['rings'][:5]}..., wanted 0-31")
-    print(json.dumps({"topic": a.topic, "clouds": clouds, "problems": problems}, indent=1))
+    times = arrived[1:a.clouds + 1]
+    rate = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 and times[-1] > times[0] else None
+    if a.max_rate is not None and (rate is None or rate > a.max_rate):
+        problems.append(f"clouds arrived at {rate} Hz, wanted at most {a.max_rate:g} Hz")
+    print(json.dumps({"topic": a.topic, "rate_hz": None if rate is None else round(rate, 2),
+                      "clouds": clouds, "problems": problems}, indent=1))
     return 1 if problems else 0
 
 

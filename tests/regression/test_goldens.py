@@ -2,7 +2,8 @@
 messages, for the environments in cases/*.env. Names starting refused- must exit 1, others 0.
 
 `check` runs in-process with the image's paths (the SDK at /hesai_ws/src/src/...); only the
-calibration-file existence check is pointed at this checkout's SDK submodule.
+calibration-file existence check is pointed at this checkout's SDK submodule, and the recordings
+directory at the synthetic files of docker/smoke/xt32_pcap.py.
 
 REGEN=1 rewrites the goldens; read the diff: a changed golden is a changed contract.
 """
@@ -33,8 +34,12 @@ def read_env(path: Path) -> dict[str, str]:
 
 
 @pytest.fixture
-def image_paths(monkeypatch, needs_sdk):
+def image_paths(monkeypatch, needs_sdk, recordings_dir):
     fresh = importlib.reload(hesai_env)
+    # Recording cases read docker/smoke/xt32_pcap.py's synthetic files (built by the test, the
+    # same bytes every time) as if they were at /var/lib/metrolla/recordings/; the smoke tier
+    # mounts the same files there.
+    monkeypatch.setattr(fresh, "RECORDINGS_FS_ROOT", str(recordings_dir) + "/")
     image_sdk = fresh.SDK_DIR
     repo_sdk = str(REPO / "src" / "driver" / "HesaiLidar_SDK_2.0")
     original = fresh.missing_files

@@ -1,0 +1,8 @@
+exit 1
+--- stdout
+--- stderr
+hesai-driver: refusing to start: TIME_MODE='host' cannot be used with RECORDING_FILE: the SDK paces a recording by the packets' own time, and with host stamps (use_timestamp_type 1) it would play the file as fast as it can; accepted with a recording: unset, sensor, gps, ptp or ntp (clouds carry the time recorded in the packets)
+hesai-driver: refusing to start: RECORDING_FORMAT='pcapng' is not supported: the driver reads classic pcap only; accepted: pcap. Convert on the host: editcap -F pcap IN.pcapng OUT.pcap
+hesai-driver: refusing to start: RECORDING_LOOP='yes' is not 1 or 0; accepted: 1 (play the file in a loop, the default) or 0 (play it once; the driver then stays up and publishes nothing)
+hesai-driver: refusing to start: RECORDING_METADATA='xt32.csv' is not a file path this image reads; accepted: a path under /var/lib/metrolla/recordings/ of letters, digits, '_', '.', '-' and '/', without '.' or '..' components, for example /var/lib/metrolla/recordings/east.csv
+hesai-driver: refusing to start: RECORDING_STAMPS is not a variable this image knows (did you mean TIME_MODE?); accepted: LIDAR_MODEL, SENSOR_IP, SENSOR_ID, DATA_PORT, DEVICE_PORT, HOST_IP, FRAME_ID, POINTCLOUD_TOPIC, TIME_MODE, PUBLISH_SCAN, HESAI_RUN_DIR, RECORDING_FILE, RECORDING_FORMAT, RECORDING_LOOP, RECORDING_METADATA, RECORDING_STATE_FILE, DUAL_LIDAR

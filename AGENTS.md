@@ -10,7 +10,7 @@ image **`ghcr.io/metrolla-inc/hesai_driver:<tag>`** (balena-fleets `DRIVER_VERSI
 
 | Path | Whose | What |
 |---|---|---|
-| `src/`, `node/`, `msg/`, `launch/`, `CMakeLists.txt`, `package.xml` | vendor + Metrolla | driver; Metrolla changed `start.py`, `source_driver_ros2.hpp` (topic/frame parameters) and the CMake install |
+| `src/`, `node/`, `msg/`, `launch/`, `CMakeLists.txt`, `package.xml` | vendor + Metrolla | driver; Metrolla changed `start.py`, `source_driver_ros2.hpp` (topic/frame parameters; recording loops), `hesai_ros_driver_node.cc` (SIGTERM; recording playback end), added `src/manager/recording_state.hpp`, and the CMake install |
 | `config/<model>.yaml` | Metrolla | one configuration per sensor model; `config.yaml` is what the legacy node reads |
 | `Dockerfile`, `entrypoint.sh` | Metrolla | the image; `entrypoint.sh` is the v1.0.5 entrypoint plus the opt-in block |
 | `docker/` | Metrolla | the environment contract (`hesai_env.py`, `contract-entrypoint.sh`) and the smoke test |
@@ -84,17 +84,22 @@ hesai-driver: refusing to start: LIDAR_MODEL='PandarXT32-v2' is not a Hesai mode
 |---|---|---|---|---|
 | `METROLLA_DRIVER_CONTRACT` | yes | `1` | — | contract mode |
 | `LIDAR_MODEL` | yes | a model below, any case, optional `hesai-` prefix, `-`/`_` ignored | — | `config/<model>.yaml` as the base |
-| `SENSOR_IP` | yes | the sensor's IPv4 address, dotted decimal, unicast | — | `device_ip_address` (PTC target) |
+| `SENSOR_IP` | yes (optional with `RECORDING_FILE`) | the sensor's IPv4 address, dotted decimal, unicast | — | `device_ip_address` (PTC target); with a recording `""` when unset, never contacted |
 | `SENSOR_ID` | no | `^[a-z][a-z0-9_]{0,30}$` without `__` | none | node namespace `/<id>`; relative topics follow it |
 | `DATA_PORT` | no | 1024-65535 | 2368 | `udp_port` |
 | `DEVICE_PORT` | no | 1024-65535 | 9347 | `ptc_port` (the sensor's PTC TCP port) |
 | `HOST_IP` | no | IPv4, optionally `/1`-`/32`; not the sensor; with a prefix the sensor must be inside | model file (`192.168.1.100`) | a check, and `host_ip_address` (used by the SDK for SOME/IP only, which is off) |
 | `FRAME_ID` | no | 1-64 of letters, digits, `_`, not starting with a digit | `hesai_lidar` | `ros_frame_id` |
 | `POINTCLOUD_TOPIC` | no | a ROS topic name, absolute or relative | `lidar_points` (relative: `/lidar_points` without `SENSOR_ID`) | `ros_send_point_cloud_topic` |
-| `TIME_MODE` | no | `host`, `sensor`, `gps`, `ptp`, `ntp` (any case) | `sensor` | `use_timestamp_type`: 1 for `host` (receive time), else 0 (the sensor's time; the sensor must be synchronised that way, the image does not program it) |
+| `TIME_MODE` | no | `host`, `sensor`, `gps`, `ptp`, `ntp` (any case); `host` refused with `RECORDING_FILE` | `sensor` | `use_timestamp_type`: 1 for `host` (receive time), else 0 (the sensor's time; the sensor must be synchronised that way, the image does not program it) |
 | `PUBLISH_SCAN` | no | false values only | — | the driver has no LaserScan |
 | `HESAI_RUN_DIR` | no | an absolute path | `/tmp/hesai` | where `config.yaml` is written |
 | `DUAL_LIDAR` | no | unset, empty or false | — | one container per sensor |
+| `RECORDING_FILE` | no | an absolute path under `/var/lib/metrolla/recordings/` (letters, digits, `_ . - /`, no `.`/`..` components, at most 255 characters), a readable regular file there that passes the check below | unset = live sensor | `source_type: 2`, `pcap_type.pcap_path` (recording playback, below) |
+| `RECORDING_FORMAT` | with `RECORDING_FILE` | `pcap` (any case); `pcapng` refused by name ("convert on the host: editcap -F pcap") | — | a check; refused without `RECORDING_FILE` |
+| `RECORDING_LOOP` | no | `1` or `0` | `1` | `pcap_play_in_loop: true` / `false`; refused without `RECORDING_FILE` |
+| `RECORDING_METADATA` | for `jt128` | the sensor's own angle-correction file: `RECORDING_FILE`'s path rules, a file of the format the model's decoder parses (below) | unset = the image's generic file for the model | `pcap_type.correction_file_path`; refused without `RECORDING_FILE` |
+| `RECORDING_STATE_FILE` | no | `/run/metrolla/recording-state/<name>.json` (name of letters, digits, `_ . -`) in a writable directory | unset = no state file | the playback state (below); refused without `RECORDING_FILE` |
 
 - **Empty values are refused** (`DATA_PORT=`), except `DUAL_LIDAR=`.
 - **Legacy variables are refused** in contract mode with the contract's name: `SENSOR_PORT` and
@@ -103,7 +108,8 @@ hesai-driver: refusing to start: LIDAR_MODEL='PandarXT32-v2' is not a Hesai mode
   `PACKET_LOSS_TOPIC` (remove).
 - **Typos are refused** with "did you mean": any other variable starting with `HESAI_`, `LIDAR_`,
   `SENSOR_`, `DATA_`, `DEVICE_`, `HOST_`, `TIME_`, `FRAME_`, `POINTCLOUD_`, `POINT_`, `PUBLISH_`,
-  `PACKET_`, `IMU_`, `UDP_`, `PTC_`, `CONFIG_`, `OVERWRITE_` or `DUAL_`. `METROLLA_*`, `ROS_*`,
+  `PACKET_`, `IMU_`, `UDP_`, `PTC_`, `CONFIG_`, `OVERWRITE_`, `DUAL_` or `RECORDING_`
+  (`RECORDING_STAMPS`, the Seyond image's variable, is refused with "did you mean TIME_MODE?"). `METROLLA_*`, `ROS_*`,
   `RMW_*`, `FASTRTPS_*`, `TZ` pass through.
 - **Calibration files must exist.** The per-model configs name files under
   `/hesai_ws/src/driver/HesaiLidar_SDK_2.0/`, but `COPY . src/` puts the SDK at
@@ -155,6 +161,130 @@ A metrolla-edge driver template would pass:
       TIME_MODE: ptp
       ROS_LOCALHOST_ONLY: 1
 ```
+
+### Recording playback (`RECORDING_FILE`, from v2.0.10-metrolla.4)
+
+Contract mode only. With `RECORDING_FILE` the driver replays a classic pcap recording of a Hesai's
+UDP stream instead of a sensor, publishing on the same topic, frame and namespace as live
+(`SENSOR_ID`, `FRAME_ID`, `POINTCLOUD_TOPIC` as above). Legacy mode passes every `RECORDING_*`
+variable through untouched, as the v1.0.5 entrypoint does with any variable it does not know
+(`tests/legacy/cases/partner1-dev-xt32-recording-vars.env`).
+
+```yaml
+    volumes:
+      - /var/lib/metrolla/recordings:/var/lib/metrolla/recordings:ro
+      - <a writable host or tmpfs directory>:/run/metrolla/recording-state   # only with RECORDING_STATE_FILE
+    environment:
+      METROLLA_DRIVER_CONTRACT: 1
+      LIDAR_MODEL: hesai-xt32
+      SENSOR_ID: east
+      DATA_PORT: 2369                        # the port the sensor sent to in the recording
+      RECORDING_FILE: /var/lib/metrolla/recordings/east.pcap
+      RECORDING_FORMAT: pcap
+      RECORDING_LOOP: 1                      # default; 0 = play once, then stay up idle
+      RECORDING_METADATA: /var/lib/metrolla/recordings/east-correction.csv   # optional (required for jt128)
+      RECORDING_STATE_FILE: /run/metrolla/recording-state/east.json          # optional
+```
+
+What the SDK does (v2.0.10, `src/driver/HesaiLidar_SDK_2.0`; the tests in
+`tests/unit/test_vendor_contract.py` pin each point as text):
+
+- **No sensor contact.** `source_type: 2` makes `source_drive_common.hpp` read only the `pcap_type`
+  block (`lidar_udp_type`, with `use_ptc_connected`, `udp_port` and the addresses, is read for
+  `source_type 1` only). `Lidar::Init` (`libhesai/Lidar/lidar.cc:127-136`) makes a `PcapSource`
+  and no `SocketSource` (no UDP bind), the `PtcClient` (TCP 9347) and SOME/IP only for
+  `DATA_FROM_LIDAR` (l.114, 174-187), and loads correction and firetimes from the files
+  (l.257-260). The ROS 2 driver makes the PTP and correction publishers for live only. No HTTP
+  anywhere in the SDK. The smoke tier runs the image with `--network none` and finds no socket on
+  UDP 2368 or TCP 9347.
+- **Streaming.** `PcapSource` maps the file 64 MiB at a time (`pcap_source.cc:99` `CHUNK_SIZE`,
+  `mmap` l.339, remapped as the position moves, l.230) and reads one 16-byte record header and one
+  packet per call (`next()`, l.497 and 500), called once per packet by the receive thread
+  (`lidar.cc:550` `source_->Receive`, `pcap_source.cc:753-764`). The file is never read whole.
+- **Pacing** (`pcap_play_synchronization: true`, fixed): `udp_parser.cc` (l.381-398) sleeps every 50
+  packets so the packets' own time (the sensor's clock in each packet) keeps pace with the host
+  clock; the pcap records' timestamps are never read. But it takes the host time for the next
+  window before it sleeps, so every other window sleeps nothing: **the vendor's file playback runs at
+  about twice real time** (measured here with the v2.0.10 SDK built natively: a real XT32 capture
+  gave 19 clouds/s for a 10 Hz sensor). The Metrolla cloud callback therefore holds each cloud of a
+  recording until the host clock reaches its recorded start (`RecordingState::OnFrame`, anchored at
+  the first cloud and again after a rewind or a jump over 1 s); it runs in the SDK's decoding
+  thread, so decoding waits with it. Measured natively: 9.7-10.1 clouds/s for the real XT32 and
+  AT128P captures and the synthetic file; the smoke tier requires at most 15 Hz. With
+  `use_timestamp_type 1` (`TIME_MODE=host`) the "packet time" would be the receive time and neither
+  pacing could work, so `host` is refused with a recording. Clouds carry the recorded time (each
+  loop goes back in time).
+- **No port filter.** The SDK decodes every UDP datagram of the file whatever its port or source
+  (`PcapSource::distinationPort()` is never called); the decoder is chosen from the first packet
+  (`UdpParser::CreatGeneralParser`). `udp_port` is not read. So `DATA_PORT` is a check here, the
+  port the recording's data went to (default 2368), and Hesai packets to any other port are refused.
+- **Side files.** The angle correction: live, the driver reads the sensor's own over PTC (0x05) and
+  falls back to the configuration's file; from a file it can only load a file. Unset
+  `RECORDING_METADATA` renders the image's generic file for the model (points differ from live by
+  the unit's calibration; a real AT128P's PTC file differs from the generic one), set it renders
+  the unit's own file. `jt128` has no generic file in the image and needs `RECORDING_METADATA`.
+  The firetimes: live, every model but ATX loads the configuration's firetime file too (only ATX
+  asks the sensor, `lidar.cc:242-249`), so the image's generic file gives the same points as live and
+  no override is offered. For an exact ATX replay a `RECORDING_FIRETIMES` would be needed (not
+  built; ATX is not deployed).
+- **End and loop.** The SDK has no hook for either: `next()` rewinds silently at the end with
+  `pcap_play_in_loop` and only sets `is_pcap_end` (read by `Lidar::IsPlayEnded()`) when it stops;
+  its source is private to `Lidar` and the SDK is the vendor's submodule. Re-opening the file from
+  the node would race the SDK's receive thread (`Open()` unmaps what it reads), so the SDK loops
+  and the node (Metrolla code, `node/hesai_ros_driver_node.cc` with `-p metrolla_recording:=true`,
+  `src/manager/recording_state.hpp`) counts a loop when a cloud's start time is earlier than the
+  last one's. With `RECORDING_LOOP=0`, at the end the node logs once `recording ended (played
+  once)`, writes the `ended` state and **stays up** publishing nothing (the vendor node would exit 0
+  and a restart policy would replay the file); `docker stop` ends it. Without
+  `metrolla_recording` (legacy mode, live) the vendor loop runs unchanged.
+- **Playback state** (`RECORDING_STATE_FILE`): `{"state": "playing"|"ended", "loops_done": N,
+  "started_at": "<RFC 3339 UTC>", "ended_at": "<only when ended>"}`, written atomically (temporary
+  file in the same directory, fsync, rename): by the contract at start (`playing`, 0; it refuses to
+  start when it cannot write there), by the node after each loop (at most once a second) and once at
+  the end of a single play (`ended`, `loops_done` 1). Unset: nothing is written. A recording whose
+  sensor clock steps back inside the file would count a loop there.
+- Known SDK limit: its pacing casts a 64-bit microsecond difference to `int`, so at the loop seam
+  of a recording longer than about 35 minutes it may sleep instead of continuing (read from the
+  source, not seen; for Lane 1 to check with a long file). A single play of `RECORDING_LOOP=0` ends when the reader reaches
+  the end of the file, up to the receive buffer before the last cloud is published.
+
+The start-up check (`inspect_recording` and `inspect_correction` in `docker/hesai_env.py`, before
+the driver starts; also run by `check`, whose output names the recording and what was found, and
+whose `--json` has `recording`: file, format, loop, metadata, state file, `found`). The content scan
+reads at most the first 64 MiB, then follows the record headers alone to the end (about 1 s for a
+440 MB file). Refused, one line naming the variable, exit 1:
+
+| File | Why |
+|---|---|
+| missing, not a regular file, unreadable by the driver's uid, a link out of the directory | the SDK logs "open pcap file error" and the node runs with no cloud |
+| pcapng (`0a 0d 0d 0a`) | not classic pcap: `editcap -F pcap IN.pcapng OUT.pcap` |
+| nanosecond (`4d 3c b2 a1`), big-endian, modified pcap, anything not `d4 c3 b2 a1` | `PcapSource::Open` accepts the magic `0xa1b2c3d4` only ("Not a valid .pcap file") |
+| link type other than 1 (Ethernet; `tcpdump -i any` writes Linux cooked capture) | the SDK never reads the link type and parses every record as Ethernet |
+| no UDP packet to `DATA_PORT` in the first 64 MiB (the ports it holds are named, most common first) | wrong `DATA_PORT`, or not this sensor's data |
+| Hesai packets to other UDP ports too | the SDK would decode them into this sensor's cloud (two sensors in one file) |
+| packets to `DATA_PORT` cut short by the snap length, IP fragments, IPv4 options, IPv6 in a VLAN tag | the SDK reads fixed header sizes and does not reassemble |
+| a last record cut short (a capture killed mid-write) | the reader stops there for ever: no loop, no end |
+| no Hesai packet to `DATA_PORT`, a protocol the SDK has no decoder for, or one another model sends (`xt32` file with `LIDAR_MODEL=at128e2x`) | no cloud, or the wrong decoder for the correction file |
+
+Accepted: plain Ethernet with IPv4 or IPv6, one 802.1Q tag with IPv4, other UDP traffic (PTP,
+fault messages) beside the data, records over 3000 bytes (skipped by the SDK as by the check).
+The protocol per model: AT128E2X/E3X 4.1 or 4.3, ATX 4.7, FT120 7.2, OT128, Pandar128E3X and
+Pandar90E3X 1.4, PandarQT 3.1, QT128C2X 3.2, XT16 6.1 with 16 channels and 8 blocks, XT32 6.1 with
+32 and 8, XT32M2X 6.1 with 32 and 6, Pandar40P and Pandar64 by packet size; ET25 and JT128 are not
+named by this SDK, any packet it decodes is accepted for them.
+
+`RECORDING_METADATA` is checked as the model's decoder parses it: the CSV models (XT, QT, OT128,
+Pandar*) as `GeneralParser::LoadCorrectionString` does (first line skipped, an `EEFF` line skips the
+next, `channel,elevation,azimuth` rows, channels 1-256 in order) with the channel count of the
+image's own file (32 for XT32, 128 for OT128, ...); AT128E2X/E3X as the binary of
+`Udp4_3Parser` (`ee ff`, version 5, 128 channels, the length its header needs); ATX, ET25 and FT120
+must have the image's file's first four bytes and size; JT128 any CSV of that form or a binary
+starting `ee ff`. A file at most 4 MiB.
+
+Real captures (25 Nov 2026, C16, read-only): the AT128P 60 s file passes as `at128e2x` (protocol
+4.3, 386,761 records, its PTC 0x05 file passes as `RECORDING_METADATA`); the XT32 60 s file passes
+as `xt32` with `DATA_PORT=2369` (the port it was recorded on; with the default 2368 it is refused
+naming 2369), and its PTC 0x05 CSV passes (32 channels).
 
 ## sensor-tool: the sensor's own settings
 
@@ -228,5 +358,7 @@ and the HTTP interface on loopback).
   from the v1.0.5 entrypoint. Add a fleet environment there when a fleet's compose changes.
 - A change of the contract changes a golden: regenerate on purpose (`REGEN=1`), read the diff,
   update the table above in the same commit.
-- Vendor files: minimal changes, one commit each, with the reason. This contract needed none.
+- Vendor files: minimal changes, one commit each, with the reason. Recording playback changed the
+  node's main loop and the ROS 2 cloud callback (only with `metrolla_recording` / a pcap source);
+  the SDK submodule is never changed.
 - Every bug fix adds a regression test. Never push an image except through a tag.

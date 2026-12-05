@@ -1,0 +1,5 @@
+exit 1
+--- stdout
+--- stderr
+hesai-driver: refusing to start: RECORDING_FILE='/var/lib/metrolla/recordings/xt32.pcap' holds Hesai packets of protocol 6.1 (32 channels, 8 blocks) (PandarXT (Udp6_1Parser)) to DATA_PORT 2368, and LIDAR_MODEL AT128E2X sends 4.1 or 4.3; accepted: the LIDAR_MODEL of the sensor that made the recording
+hesai-driver: refusing to start: RECORDING_METADATA='/var/lib/metrolla/recordings/xt16.csv' is not an AT128 binary correction file (it does not start ee ff); accepted: this sensor's own angle-correction file, as the sensor gives it over PTC (command 0x05) or as Hesai ships it
