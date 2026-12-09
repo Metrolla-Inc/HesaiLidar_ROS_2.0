@@ -2,7 +2,12 @@
 
 All notable changes to the Hesai Lidar ROS2 Driver project will be documented in this file.
 
-## [Unreleased] (next tag: v2.0.10-metrolla.5)
+## [Unreleased] (next tag: v2.0.10-metrolla.6)
+
+### Fixed
+- **sensor-tool set-net on a real PandarXT-32** (firmware 1.0.15, 9 Dec 2026): the XT32 takes a new address at once and never answers PTC 0x21, so the session was cut and the change reported `unverified` (exit 5) although it had worked. A cut session at an address change is now followed by looking for the sensor at the new address, as after an answer (`set`, with a warning); a cut session without a new address stays an error. Fake sensor fault `mute_on_move`; tests `test_set_net_on_a_sensor_that_moves_without_answering_is_set` (PTC and HTTP sensor) and `test_a_cut_session_without_a_new_address_stays_unverified`.
+
+## v2.0.10-metrolla.5
 
 ### Fixed
 - **sensor-tool on real sensors** (2.3.3 sensor certification, lab AT128P firmware 4.50.19 and PandarXT-32 firmware 1.0.15): the AT128P's model is read from its inventory's part number (`AT128P-S01-58` -> `AT128P`; it was `null`); `device_info` from a real XT32 spells the firmware `SW_Ver` (read as well as `SW Ver`; it was `null`) and names the board in `Model` (`Pandar_ZYNQ`), so the model is `ProdName` (`PandarXT`) where the sensor gives one; the PTP port state of PTC 0x06 is read at bytes 16-19 of the AT128P's 24-byte answer (it read the zeros at 8-11 and said `unknown(0)`; now `slave` under a grandmaster). Pinned by the sensors' own answers in `tests/fixtures/sensor_tool/` and `tests/unit/test_sensor_tool_real.py`. Writes unchanged.

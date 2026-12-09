@@ -13,7 +13,8 @@ Faults: `refuse` (code -> PTC return code), `live=False` (a new address is taken
 restart), `deaf` (codes it acknowledges and does not take), `vanish` (after this code it answers
 nowhere), `no_ptp_config` (0x26 is refused), `http_dest=False` / `http_ptp=False` (lidar_config
 without the destination / without PTPConfig), `http_clock=False` (without ClockSource),
-`http_refuse` (HTTP keys whose write is answered with an error).
+`http_refuse` (HTTP keys whose write is answered with an error), `mute_on_move` (a new address is
+taken at once and 0x21 gets no answer: the session just ends, as on the real PandarXT-32).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ class FakeHesai:
         self.http_dest, self.http_ptp = faults.pop("http_dest", True), faults.pop("http_ptp", True)
         self.http_clock = faults.pop("http_clock", True)
         self.http_refuse = tuple(faults.pop("http_refuse", ()))
+        self.mute_on_move = faults.pop("mute_on_move", False)
         assert not faults, faults
         self.codes, self.payloads, self.queries = [], {}, []
         self.ptc_sessions = self.open = self.max_open = 0
@@ -110,7 +112,10 @@ class FakeHesai:
                         return
                     self.codes.append(code)
                     self.payloads.setdefault(code, []).append(payload)
+                    was = self.ip
                     status, body = self._command(code, payload)
+                    if self.mute_on_move and code == 0x21 and self.ip != was:
+                        return  # moved without an answer: the session just ends
                     connection.sendall(struct.pack(">BBBBI", 0x47, 0x74, code, status, len(body)) + body)
                     if not self.alive or connection.getsockname()[0] != self.ip:
                         return  # it moved or went away: the session ends
