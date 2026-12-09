@@ -68,7 +68,15 @@ Not possible, or not known: peer-to-peer delay (said as unsupported); the timesc
 grandmaster's and is not a sensor setting. The netmask and the gateway are read over PTC only.
 What `lidar_config` holds beyond the fleet script's four keys has no first-hand source here (see
 `http_state`): the answer lists the keys the sensor gave (`http_keys`), and what it did not give
-is read over PTC or said to be unreadable. None of this has been run against a real sensor.
+is read over PTC or said to be unreadable.
+
+Run against real sensors (Metrolla's 2.3.3 sensor certification, 9 Dec 2026), with this file as the
+image v2.0.10-metrolla.4 ships it: an AT128P (firmware 4.50.19, PTC only): probe, get-net, set-dest
+(port, then address, then back; idempotent), set-net (to a new address, which needed the restart,
+then back); everything read back equal to the first read. A PandarXT-32 (firmware 1.0.15): probe and
+get-net over HTTP and PTC. The reading fixes that came from them are in
+tests/unit/test_sensor_tool_real.py, on the sensors' own answers. set-ptp and set-time have not
+written to a real sensor.
 """
 
 from __future__ import annotations
@@ -539,11 +547,18 @@ def _address(raw: bytes) -> str:
 
 
 def http_identity(info: dict) -> dict:
-    """device_info (Hesai's developer guide): SN, Mac, Model, "SW Ver"."""
+    """device_info: SN, Mac, Model and "SW Ver" (Hesai's developer guide). A real PandarXT-32 (firmware
+    1.0.15, the lab sensor, 9 Dec 2026; tests/fixtures/sensor_tool/xt32-device_info.json) writes
+    "SW_Ver", and its Model is "Pandar_ZYNQ", the board: the product is in "ProdName" ("PandarXT").
+    So the model is ProdName where the sensor gives one, else Model; the firmware is either spelling."""
     identity = blank_identity(VENDOR)
-    for key, name in (("model", "Model"), ("serial", "SN"), ("mac", "Mac"), ("firmware", "SW Ver")):
-        value = info.get(name)
-        identity[key] = str(value).strip()[:64] if isinstance(value, (str, int)) and str(value).strip() else None
+    for key, names in (("model", ("ProdName", "Model")), ("serial", ("SN",)), ("mac", ("Mac",)),
+                       ("firmware", ("SW Ver", "SW_Ver"))):
+        for name in names:
+            value = info.get(name)
+            if isinstance(value, (str, int)) and str(value).strip():
+                identity[key] = str(value).strip()[:64]
+                break
     if identity["mac"]:
         identity["mac"] = identity["mac"].lower()
     return identity
@@ -558,6 +573,11 @@ def ptc_identity(session: Ptc) -> dict:
     raw = session.read(0x07)
     identity = blank_identity(VENDOR)
     identity["serial"] = _text(raw[:18])
+    if len(raw) >= 216:
+        # The part number names the model: "AT128P-S01-58" on the lab AT128P (firmware 4.50.19, 9 Dec
+        # 2026; tests/fixtures/sensor_tool/at128p-ptc.json). Its first part is the model.
+        part = _text(raw[18:50])
+        identity["model"] = part.split("-", 1)[0] if part else None
     for start in ((50, 18) if len(raw) >= 216 else (18,)):
         date = _text(raw[start:start + 16]) if len(raw) >= start + 38 else None
         if date and any(ch.isdigit() for ch in date) and all(ch.isdigit() or ch in "-/. :" for ch in date):
@@ -669,8 +689,13 @@ def ptc_ptp(run: Run, session: Ptc, state: dict, config: dict) -> None:
             ptp["_intervals"], ptp["_reserved"] = struct.unpack(">bbb", raw[4:7]), len(raw) >= 8
     try:
         raw = session.read(0x06, b"\x01")
-        if len(raw) >= 12:
-            state_number = struct.unpack(">i", raw[8:12])[0]
+        # nebula's HesaiPtpDiagStatus: offset (8 bytes), port state (4), elapsed time (4): the 16 bytes
+        # of the lab XT32. The lab AT128P answers 24 bytes with 8 more before the state: offset, 8
+        # bytes of zero, state, elapsed (tests/fixtures/sensor_tool/at128p-ptc.json: state 9, slave,
+        # and offset -72486 ns under a grandmaster; 8 without one).
+        at = 16 if len(raw) >= 24 else 8
+        if len(raw) >= at + 4:
+            state_number = struct.unpack(">i", raw[at:at + 4])[0]
             ptp["status"] = PORT_STATE.get(state_number, f"unknown({state_number})")
     except PtcRefused:
         pass  # the status is extra
