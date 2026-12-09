@@ -1,0 +1,36 @@
+{
+ "Head": {
+  "ErrorCode": "0",
+  "Message": "Success"
+ },
+ "Body": {
+  "SN": "XT4DBB23E54DBB57",
+  "Mac": "EC:9F:0D:03:1F:4C",
+  "SW_Ver": "1.0.15",
+  "HW_Ver": "1.0.0",
+  "FW_Ver": "1.2.8",
+  "Model": "Pandar_ZYNQ",
+  "AngleOffset": "8836",
+  "CalibSize": "0",
+  "FPGA_Ver": "",
+  "LidarCalibSize": "384",
+  "Up_Fpga_Ver": "  1.5.10",
+  "Udp_Seq": "1",
+  "ProdDate": "2025-09-08",
+  "ProdName": "PandarXT",
+  "LidarDataFormat": "1",
+  "Trigger_Method": "0",
+  "LaserNum": "32",
+  "Firing_Method": "",
+  "AccAnglePhase": "0",
+  "AccAnglePeak": "0",
+  "AccAngleEnable": "0",
+  "MotorType": "0",
+  "LargeCodeRange": "1",
+  "CodeWheel_cal": "1",
+  "MotorStartAngle_en": "0",
+  "MotorStartAngle_val": "0",
+  "UpFpgaConfigSha": "fce67b4c",
+  "UpFpgaCorrectSha": "66129e02"
+ }
+}
