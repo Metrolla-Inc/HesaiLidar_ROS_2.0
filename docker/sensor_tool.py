@@ -1012,6 +1012,15 @@ def set_net(run: Run) -> None:
             writer.ptc(session, 0x21, payload)
         except PtcRefused as exc:
             raise Stop("failed", str(exc)) from None
+        except NoAnswer:
+            # A real PandarXT-32 (firmware 1.0.15, 9 Dec 2026) takes a new address at once and never answers
+            # 0x21 at the old one: the session is cut. With a new address that is not a failure; the
+            # sensor is looked for at the new address as after an answer. Anything else stays unverified.
+            if "net.ip" not in changed:
+                raise
+            session.close()
+            run.warn("the sensor ended the PTC session at the address change without an answer (it took the new "
+                     "address at once, as the PandarXT-32 does); it was looked for at the new address")
         deadline = time.monotonic() + args.verify_timeout
         if "net.ip" not in changed:
             def read():
@@ -1036,6 +1045,8 @@ def moved(run: Run, session: Ptc, writer: Writer, wanted: dict, http: bool, dead
     echo = None
     if http:
         try:
+            if session.sock is None:
+                raise NoAnswer("the session ended at the address change")
             echo = ptc_config(session)
         except (NoAnswer, PtcRefused):
             session.close()

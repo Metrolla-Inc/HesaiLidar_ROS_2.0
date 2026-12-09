@@ -167,6 +167,23 @@ def test_set_net_taken_live():
         assert fake.codes.count(0x21) == 1
 
 
+@pytest.mark.parametrize("http", [False, True])
+def test_set_net_on_a_sensor_that_moves_without_answering_is_set(http):
+    """The lab PandarXT-32 (9 Dec 2026): 0x21 gets no answer, the sensor is at the new address at once."""
+    with FakeHesai(http=http, mute_on_move=True) as fake:
+        answer, status = run(fake, "set-net", "--ip", A, *NET, "--verify-timeout", "5", "--driver-stopped", expect="set")
+        assert status == 0 and answer["answers_at"] == B and fake.ip == B and answer["reboot"] == "none"
+        assert 0x10 not in fake.codes and fake.codes.count(0x21) == 1
+        assert any("ended the PTC session" in w for w in answer["warnings"])
+        run(fake, "set-net", "--ip", B, *NET, "--driver-stopped", expect="unchanged")
+
+
+def test_a_cut_session_without_a_new_address_stays_unverified():
+    with FakeHesai(vanish=0x21) as fake:
+        run(fake, "set-net", "--ip", A, "--new-ip", A, "--netmask", "255.255.0.0", "--gateway", "127.0.0.254",
+            "--verify-timeout", "1", "--driver-stopped", expect="unverified")
+
+
 def test_set_net_restarts_a_sensor_that_does_not_take_the_address_live():
     with FakeHesai(live=False) as fake:
         answer, _ = run(fake, "set-net", "--ip", A, *NET, "--verify-timeout", "5", "--driver-stopped", expect="set")
