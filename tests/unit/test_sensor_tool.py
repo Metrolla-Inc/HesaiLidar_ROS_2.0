@@ -181,7 +181,7 @@ def test_set_net_on_a_sensor_that_moves_without_answering_is_set(http):
 def test_a_cut_session_without_a_new_address_stays_unverified():
     with FakeHesai(vanish=0x21) as fake:
         run(fake, "set-net", "--ip", A, "--new-ip", A, "--netmask", "255.255.0.0", "--gateway", "127.0.0.254",
-            "--verify-timeout", "1", "--driver-stopped", expect="no-answer")
+            "--verify-timeout", "1", "--driver-stopped", expect="unverified")
 
 
 def test_set_net_restarts_a_sensor_that_does_not_take_the_address_live():
