@@ -48,6 +48,8 @@
 #include <boost/thread.hpp>
 #include "source_drive_common.hpp"
 #include "recording_state.hpp"
+#include "fault_message.hpp"
+#include "frame_summary.hpp"
 
 class SourceDriver
 {
@@ -71,6 +73,8 @@ protected:
   void RecievePacket(const hesai_ros_driver::msg::UdpFrame::SharedPtr msg);
   // Used to publish point clouds through 'ros_send_point_cloud_topic'
   void SendPointCloud(const LidarDecodedFrame<LidarPointXYZIRT>& msg);
+  // Metrolla: the first-cloud line and one summary line a minute (manager/frame_summary.hpp)
+  void LogSummary(const LidarDecodedFrame<LidarPointXYZIRT>& frame);
   // Used to publish the original pcake through 'ros_send_packet_topic'
   void SendPacket(const UdpFrame_t&  ros_msg, double timestamp);
 
@@ -117,6 +121,8 @@ protected:
 
   //spin thread while recieve data from ROS topic
   boost::thread* subscription_spin_thread_;
+  // Metrolla: one summary line a minute instead of a line per cloud (manager/frame_summary.hpp).
+  metrolla::FrameSummary summary_;
 };
 inline void SourceDriver::Init(const YAML::Node& config)
 {
@@ -199,8 +205,11 @@ inline void SourceDriver::Init(const YAML::Node& config)
     driver_ptr_->RegRecvCallback([this, from_pcap](const hesai::lidar::LidarDecodedFrame<hesai::lidar::LidarPointXYZIRT>& frame) {  
       if (from_pcap) metrolla::RecordingState::Get().OnFrame(frame.frame_start_timestamp);
       this->SendPointCloud(frame);  
+      this->LogSummary(frame);
     });  
   }
+  // Metrolla: fault messages the SDK decodes (AT128, ATX) are counted for the summary, nothing else.
+  driver_ptr_->RegRecvCallback([this](const hesai::lidar::FaultMessageInfo&) { summary_.OnFaultMessage(); });
   if (driver_param.input_param.send_imu_ros) {
     driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendImuConfig, this, std::placeholders::_1));
   }
@@ -248,6 +257,26 @@ inline void SourceDriver::SendPacket(const UdpFrame_t& msg, double timestamp)
 inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIRT>& msg)
 {
   pub_->publish(ToRosMsg(msg, frame_id_));
+}
+
+inline void SourceDriver::LogSummary(const LidarDecodedFrame<LidarPointXYZIRT>& frame)
+{
+  uint64_t seq_total = 0, seq_lost = 0;
+  auto* parser = driver_ptr_->lidar_ptr_ ? driver_ptr_->lidar_ptr_->GetGeneralParser() : nullptr;
+  if (parser != nullptr) {
+    seq_total = parser->seqnum_loss_message_.total_packet_count;
+    seq_lost = parser->seqnum_loss_message_.total_loss_count;
+  }
+  const double now = std::chrono::duration<double>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  const std::string line = summary_.OnFrame(now, frame.frame_index, frame.points_num, frame.packet_num,
+                                            seq_total, seq_lost,
+                                            metrolla::FaultMessagesBeforeDecoder().load());
+  if (!line.empty()) {
+    printf("%s\n", line.c_str());
+    std::cout.flush();
+    fflush(stdout);
+  }
 }
 
 inline void SourceDriver::SendCorrection(const u8Array_t& msg)
@@ -321,8 +350,9 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
     ++iter_timestamp_;   
   }
   // printf("HesaiLidar Runing Status [standby mode:%u]  |  [speed:%u]\n", frame.work_mode, frame.spin_speed);
-  printf("frame:%d points:%u packet:%d start time:%lf end time:%lf\n",frame.frame_index, frame.points_num, frame.packet_num, frame.points[0].timestamp, frame.points[frame.points_num - 1].timestamp) ;
-  std::cout.flush();
+  // Metrolla: the vendor's line for every cloud, now at debug level (10 lines a second at info);
+  // LogSummary prints one line a minute instead.
+  RCLCPP_DEBUG(node_ptr_->get_logger(), "frame:%d points:%u packet:%d start time:%lf end time:%lf", frame.frame_index, frame.points_num, frame.packet_num, frame.points[0].timestamp, frame.points[frame.points_num - 1].timestamp);
   auto sec = (uint64_t)floor(frame.points[0].timestamp);
   if (sec <= std::numeric_limits<int32_t>::max()) {
     ros_msg.header.stamp.sec = (uint32_t)floor(frame.points[0].timestamp);

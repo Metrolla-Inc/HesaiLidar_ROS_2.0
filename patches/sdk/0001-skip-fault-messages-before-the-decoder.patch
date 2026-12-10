@@ -1,0 +1,25 @@
+diff --git a/libhesai/UdpParser/udp_parser.cc b/libhesai/UdpParser/udp_parser.cc
+index 5c2ec6c..71f4825 100644
+--- a/libhesai/UdpParser/udp_parser.cc
++++ b/libhesai/UdpParser/udp_parser.cc
+@@ -29,6 +29,7 @@ ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #define UDP_PARSER_CC_
+ #include "udp_parser.h"
+ #include "general_parser.h"
++#include "manager/fault_message.hpp"  // Metrolla: patches/sdk/0001
+ using namespace hesai::lidar;
+ 
+ template<typename T_Point>
+@@ -144,6 +145,12 @@ void UdpParser<T_Point>::CreatGeneralParser(const UdpPacket& packet) {
+       data += SOMEIP_OFFSET;
+       packet_len -= SOMEIP_OFFSET;
+     } else {
++      // Metrolla (patches/sdk/0001): a fault message (0xCD 0xDC, an AT128 sends them to the data
++      // port) is not a data packet: skipped and counted, not warned. Anything else still warns.
++      if (metrolla::IsFaultMessage(packet.buffer, packet.packet_len, SOMEIP_OFFSET)) {
++        metrolla::FaultMessagesBeforeDecoder()++;
++        return;
++      }
+       LogWarning("Packet with invaild delimiter");
+       return;
+     }

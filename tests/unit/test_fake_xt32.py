@@ -66,3 +66,23 @@ def test_a_revolution_is_250_packets_and_deterministic():
     azimuths = [struct.unpack_from("<H", p, 12)[0] for p in first]
     wraps = [i for i in range(1, 500) if azimuths[i] < azimuths[i - 1]]
     assert wraps[1] - wraps[0] == 250
+
+
+def test_fault_message_layout_is_the_sdks_and_the_real_at128ps(needs_sdk):
+    """fault_message() against FaultMessageVersion4_3 (udp_protocol_v4_3.h, read as text): 99 bytes,
+    0xCD 0xDC, version 3, rolling counter at byte 16, CRC-32 (zlib) of bytes 0-62 little-endian at
+    63-66, as in every one of the 60,327 fault messages of a real AT128P capture (AGENTS.md)."""
+    import zlib
+
+    text = (REPO / "src/driver/HesaiLidar_SDK_2.0/libhesai/UdpProtocol/udp_protocol_v4_3.h").read_text()
+    body = re.search(r"struct FaultMessageVersion4_3 \{(.*?)\n\};", text, re.S).group(1)
+    fields = re.findall(r"^\s*(uint8_t|uint16_t|uint32_t)\s+(\w+)(?:\[(\d+)\])?;", body, re.M)
+    offsets, at = {}, 0
+    for typ, name, count in fields:
+        offsets[name] = at
+        at += SIZES[typ] * (int(count) if count else 1)
+    assert at == 99 and offsets["rolling_counter"] == 16 and offsets["crc"] == 63
+    m = fake_xt32.fault_message(0x5F)
+    assert len(m) == 99 and m[:3] == b"\xcd\xdc\x03" and m[16] == 0x5F
+    assert struct.unpack_from("<I", m, 63)[0] == zlib.crc32(m[:63])
+    assert fake_xt32.no_delimiter()[:2] not in (b"\xee\xff", b"\xcd\xdc") and len(fake_xt32.no_delimiter()) == 1080

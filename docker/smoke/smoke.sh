@@ -11,7 +11,11 @@
 #      recording cases, as the regression tier builds them).
 #   4. Contract run as the product does it (uid 97000, read-only root, tmpfs /tmp, cap-drop ALL,
 #      no-new-privileges, host network and IPC) with a synthetic PandarXT-32 (fake_xt32.py):
-#      PointCloud2 on /east/lidar_points, calibration and firetime files loaded, clean stop.
+#      PointCloud2 on /east/lidar_points, calibration and firetime files loaded, clean stop. The
+#      stream starts with 10 s of fault messages (0xCD 0xDC, 200 a second, as an AT128 sends them
+#      to the data port) and two packets a second without a delimiter: the fault messages are
+#      skipped without a warning (counted in the first-cloud line), the others still warn; one
+#      "first cloud" line and no line per cloud.
 #   5. sensor-tool is in the image and answers a usage error with its one JSON object, run with
 #      the host's own container options. No sensor is contacted.
 #   6. Recording playback (RECORDING_FILE): fake_xt32.py's packets written as a classic pcap
@@ -167,7 +171,7 @@ expect "/tmp/hesai/config.yaml in the container equals check's render" \
     diff -u "$WORK/expected.yaml" "$WORK/actual.yaml"
 
 python3 "$HERE/fake_xt32.py" --sensor-ip "$SENSOR_IP" --data-port 2368 --ptc-port 9347 \
-    --host 127.0.0.1 --seconds 40 > "$WORK/fake.log" 2>&1 &
+    --host 127.0.0.1 --seconds 40 --lead-in 10 --fault-hz 200 > "$WORK/fake.log" 2>&1 &
 FAKE=$!
 set +e
 docker run --rm "${RESTRICT[@]}" -e ROS_LOCALHOST_ONLY=1 -v "$HERE:/smoke:ro" --entrypoint bash "$IMAGE" \
@@ -186,6 +190,20 @@ expect "firetime file loaded" grep -q "Open firetime file success!" "$WORK/drive
 if grep -q "load firetime error\|Open correction file failed" "$WORK/driver.log"; then
     fail "calibration load error in the log"
 fi
+# Quiet log: fault messages before the decoder are not warned (200 a second would give ~2,000
+# warnings in 10 s), packets without a delimiter still are, and no line per cloud. Each packet
+# without a delimiter can warn twice: once itself, and once for the SDK's own receive-timeout
+# packet (lidar.cc: after a non-fault packet, the next 1 ms select timeout queues a packet starting
+# 00 00 while the stream is only fault messages 5 ms apart), plus one timeout before the stream.
+nodelim=$(sed -n 's/.* \([0-9]*\) packets without a delimiter$/\1/p' "$WORK/fake.log")
+warned=$(grep -c "Packet with invaild delimiter" "$WORK/driver.log" || true)
+expect "packets without a delimiter still warned, fault messages not ($warned warnings for ${nodelim:-?} such packets, 1-$((2 * ${nodelim:-0} + 2)) allowed)" \
+    test "${nodelim:-0}" -ge 1 -a "$warned" -ge 1 -a "$warned" -le $((2 * ${nodelim:-0} + 2))
+grep "hesai-driver: first cloud:" "$WORK/driver.log" || true
+expect "one first-cloud line" test "$(grep -c "hesai-driver: first cloud: frame " "$WORK/driver.log")" = 1
+skipped=$(sed -n 's/.*; \([0-9]*\) fault-message packets skipped before it;.*/\1/p' "$WORK/driver.log")
+expect "fault messages before the decoder skipped and counted (${skipped:-none})" test "${skipped:-0}" -ge 1
+expect "no log line per cloud" bash -c "! grep -q '^frame:[0-9]* points:' '$WORK/driver.log'"
 docker stop -t 10 "$NAME" > /dev/null
 code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
 expect "stopped by SIGTERM, not SIGKILL (exit $code)" test "$code" != 137

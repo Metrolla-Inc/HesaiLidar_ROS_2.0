@@ -10,7 +10,8 @@ image **`ghcr.io/metrolla-inc/hesai_driver:<tag>`** (balena-fleets `DRIVER_VERSI
 
 | Path | Whose | What |
 |---|---|---|
-| `src/`, `node/`, `msg/`, `launch/`, `CMakeLists.txt`, `package.xml` | vendor + Metrolla | driver; Metrolla changed `start.py`, `source_driver_ros2.hpp` (topic/frame parameters; recording loops), `hesai_ros_driver_node.cc` (SIGTERM; recording playback end), added `src/manager/recording_state.hpp`, and the CMake install |
+| `src/`, `node/`, `msg/`, `launch/`, `CMakeLists.txt`, `package.xml` | vendor + Metrolla | driver; Metrolla changed `start.py`, `source_driver_ros2.hpp` (topic/frame parameters; recording loops; the per-cloud line to debug level and a summary a minute), `hesai_ros_driver_node.cc` (SIGTERM; recording playback end), added `src/manager/recording_state.hpp`, `frame_summary.hpp`, `fault_message.hpp`, and the CMake install |
+| `patches/sdk/` | Metrolla | patches to the vendor SDK, applied by the Dockerfile to the image's copy (below, "Vendor SDK patches"); the submodule stays at the vendor's commit |
 | `config/<model>.yaml` | Metrolla | one configuration per sensor model; `config.yaml` is what the legacy node reads |
 | `Dockerfile`, `entrypoint.sh` | Metrolla | the image; `entrypoint.sh` is the v1.0.5 entrypoint plus the opt-in block |
 | `docker/` | Metrolla | the environment contract (`hesai_env.py`, `contract-entrypoint.sh`) and the smoke test |
@@ -337,6 +338,63 @@ refused/failed/no answer, 3 unsupported, 5 a change sent and not read back.
 Tests: `tests/unit/test_sensor_tool.py`, against `tests/unit/fake_hesai_sensor.py` (a PTC server
 and the HTTP interface on loopback).
 
+## Driver log (from v2.0.10-metrolla.7)
+
+At info level the driver no longer prints a line for every cloud. The vendor's
+`frame:N points:P packet:K start time:S end time:E` (10 lines a second for a 10 Hz sensor) is at
+ROS debug level (`--ros-args --log-level hesai_ros_driver_node:=debug` shows it). Instead
+(`src/manager/frame_summary.hpp`, called from the cloud callback, live and recording):
+
+```
+hesai-driver: first cloud: frame 1, 159744 points, 624 packets; 6 fault-message packets skipped before it; then a summary once a minute
+hesai-driver: last 60 s: 601 clouds (frames 1-601, 0 missing), 375625 packets, 0 lost, 12000 fault messages
+```
+
+- "missing": frame numbers skipped since the line before (frames the SDK dropped or did not
+  publish, e.g. under its minimum point count); a frame count that starts again is not counted.
+- "lost": the SDK's sequence-number count (`enable_packet_loss_tool`, on in the model
+  configurations); `loss not counted` when the SDK counted nothing.
+- "fault messages": the ones the SDK decoded (`RegRecvCallback(FaultMessageInfo)`: AT128 and ATX
+  decode them, the other decoders ignore them); the first line counts the ones skipped before the
+  decoder existed (below).
+- The window is host time (steady clock), so a recording's loops do not confuse it; a summary is
+  printed with a cloud, so a stream that stops prints nothing until it comes back. ROS 1
+  (`source_driver_ros1.hpp`, not built) keeps the vendor line.
+
+**Fault messages on the data port.** An AT128 sends its fault messages to the data port (a real
+AT128P, firmware 4.50.19, 9 Dec 2026: 60,327 packets of 99 bytes beside 1,885,283 data packets of
+1118 bytes in 302 s, about 200 a second, all from port 10000 to 2368; `set-dest` does not move
+them). Each starts `cd dc 03 00` and is laid out as the SDK's `FaultMessageVersion4_3`
+(`udp_protocol_v4_3.h`: rolling counter at byte 16, CRC-32 (zlib) of bytes 0-62 little-endian at
+63-66, checked on every one of the 60,327). After the decoder exists the SDK's processing thread
+already routes them (99 bytes, or `0xCD 0xDC` at byte 0 or after a SOME/IP header) to its fault
+parser, quietly. Before it exists, `Lidar::Init` hands every packet to
+`UdpParser::CreatGeneralParser`, which warned `Packet with invaild delimiter` for each (6 and 8
+times at the two starts of that run). The rule now (`metrolla::IsFaultMessage`, patch 0001): a
+packet starting `0xCD 0xDC` (at byte 0 or after the SOME/IP header) is a fault message, skipped
+without a warning and counted (reported once, in the first-cloud line); any other packet without
+a data delimiter (`0xEE 0xFF`) is still warned, every time, as before (it happens only before the
+first data packet). The decoder is chosen by the first data packet, as before, and nothing after
+that changes: the clouds are the same.
+
+## Vendor SDK patches (`patches/sdk/`)
+
+The submodule (`src/driver/HesaiLidar_SDK_2.0`) stays at the vendor's commit `bae81f2`; Metrolla
+cannot push to the vendor's repository. Where a change has to be inside the SDK, it is a patch in
+`patches/sdk/`, applied by the Dockerfile to the image's copy before the build
+(`patch -p1 --forward --fuzz=0`: a patch that no longer fits a new SDK fails the build), kept as
+small as the change allows, with the logic in Metrolla's own header under `src/manager/`. A
+native build from the checkout (colcon outside Docker) does not apply them.
+
+| Patch | File | What | Why |
+|---|---|---|---|
+| `0001-skip-fault-messages-before-the-decoder.patch` | `libhesai/UdpParser/udp_parser.cc` (`CreatGeneralParser`) | `#include "manager/fault_message.hpp"`; before the "invaild delimiter" warning, a fault message (`metrolla::IsFaultMessage`) is counted and skipped | the warning fired for every AT128 fault message before the first data packet; only the SDK sees the packet there (its log callback gets the text only) |
+
+Tests: `tests/unit/test_quiet_logs.py` compiles the vendor's `UdpParser` from a copy of the
+submodule with and without the patch (the host's C++ compiler, no ROS) and drives it with fault
+messages in the real layout, one after a SOME/IP header, packets without a delimiter and an AT128
+data packet; every patch must apply to the pinned submodule (`git apply --check`).
+
 ## Image and release
 
 - Base: `ros:jazzy-ros-core-noble` as before, pinned by its multi-arch index digest
@@ -344,7 +402,8 @@ and the HTTP interface on loopback).
   2026-11-21; tag updated 2026-11-20 06:18 UTC). A build from the bare tag that day used exactly
   this image. v1.0.5 was built from whatever the tag was then; that cannot be reproduced.
 - Build steps unchanged otherwise (colcon Release, rviz2, `/entrypoint.sh`, default command); the
-  contract adds `/opt/metrolla/hesai/` and the build-time `selfcheck`.
+  contract adds `/opt/metrolla/hesai/` and the build-time `selfcheck`; `patches/sdk/` is applied
+  to the copied SDK before colcon.
 - **Release:** `.github/workflows/docker-build.yml` pushes
   `ghcr.io/metrolla-inc/hesai_driver:<tag>` (amd64 + arm64) **only for a pushed `v*` git tag**,
   refuses to overwrite a tag that already exists in the registry, and records the digest (job
@@ -360,5 +419,6 @@ and the HTTP interface on loopback).
   update the table above in the same commit.
 - Vendor files: minimal changes, one commit each, with the reason. Recording playback changed the
   node's main loop and the ROS 2 cloud callback (only with `metrolla_recording` / a pcap source);
-  the SDK submodule is never changed.
+  the SDK submodule's commit is never changed: an SDK change is a patch in `patches/sdk/` (above),
+  applied by the Dockerfile to its copy, and listed in the table.
 - Every bug fix adds a regression test. Never push an image except through a tag.
