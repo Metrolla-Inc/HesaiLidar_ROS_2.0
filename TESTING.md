@@ -102,8 +102,11 @@ at least 60,000 points, every point 2.000-7.156 m away, rings 0-31; the log line
 correction file success!" and "Open firetime file success!"; a clean stop on SIGTERM. The stream
 starts with 10 s of fault messages (`fault_message()`: 99 B in the SDK's and the real AT128P's
 layout, 200 a second) and two packets a second without a delimiter, and keeps 200 fault messages a
-second among the data: the log must have 1-22 "Packet with invaild delimiter" warnings (the
-packets without a delimiter; the fault messages would give about 2,000), one "first cloud" line
+second among the data: the log must have between 1 and 2 x N + 2 "Packet with invaild delimiter"
+warnings for the N packets without a delimiter the fake sent (each can warn twice: itself and the
+SDK's own receive-timeout packet that follows it while only fault messages arrive, 5 ms apart; CI
+run 1: N = 20, 41 warnings, 1,956 fault messages skipped; the fault messages would give about
+2,000), one "first cloud" line
 counting at least one skipped fault message, and no `frame:` line.
 
 **Run locally (partial, not the image):** on 2026-11-21 the driver was built with colcon in a

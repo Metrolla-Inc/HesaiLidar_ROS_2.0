@@ -191,10 +191,14 @@ if grep -q "load firetime error\|Open correction file failed" "$WORK/driver.log"
     fail "calibration load error in the log"
 fi
 # Quiet log: fault messages before the decoder are not warned (200 a second would give ~2,000
-# warnings in 10 s), packets without a delimiter still are (2 a second), and no line per cloud.
+# warnings in 10 s), packets without a delimiter still are, and no line per cloud. Each packet
+# without a delimiter can warn twice: once itself, and once for the SDK's own receive-timeout
+# packet (lidar.cc: after a non-fault packet, the next 1 ms select timeout queues a packet starting
+# 00 00 while the stream is only fault messages 5 ms apart), plus one timeout before the stream.
+nodelim=$(sed -n 's/.* \([0-9]*\) packets without a delimiter$/\1/p' "$WORK/fake.log")
 warned=$(grep -c "Packet with invaild delimiter" "$WORK/driver.log" || true)
-expect "packets without a delimiter still warned, fault messages not ($warned warnings, 1-22 allowed)" \
-    test "$warned" -ge 1 -a "$warned" -le 22
+expect "packets without a delimiter still warned, fault messages not ($warned warnings for ${nodelim:-?} such packets, 1-$((2 * ${nodelim:-0} + 2)) allowed)" \
+    test "${nodelim:-0}" -ge 1 -a "$warned" -ge 1 -a "$warned" -le $((2 * ${nodelim:-0} + 2))
 grep "hesai-driver: first cloud:" "$WORK/driver.log" || true
 expect "one first-cloud line" test "$(grep -c "hesai-driver: first cloud: frame " "$WORK/driver.log")" = 1
 skipped=$(sed -n 's/.*; \([0-9]*\) fault-message packets skipped before it;.*/\1/p' "$WORK/driver.log")
