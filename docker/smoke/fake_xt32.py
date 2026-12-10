@@ -15,7 +15,18 @@ fails and it loads the calibration files named in its configuration, as it does 
 sensor refuses. With use_ptc_connected the v2.0.10 SDK waits for this connection without a
 timeout before it decodes anything.
 
+Fault messages (--lead-in, --fault-hz): an AT128 sends its fault messages to the data port too
+(a real AT128P, firmware 4.50.19: 99 bytes, about 200 a second). fault_message() lays one out as
+the SDK's FaultMessageVersion4_3 (libhesai/UdpProtocol/udp_protocol_v4_3.h), as the real ones are:
+0xCD 0xDC, version 3, UTC 6 B, timestamp 4 B, operate state, fault state, fault code type,
+rolling counter (byte 16), ..., CRC-32 of bytes 0-62 little-endian at 63-66, 32 B of cyber
+security. With --lead-in S the stream starts with S seconds of fault messages only (200 a second)
+and two packets a second without any delimiter (no_delimiter()), so the driver starts before its
+decoder exists, as at a real AT128 start; --fault-hz keeps fault messages between the data
+packets after that.
+
 Usage: fake_xt32.py --sensor-ip IP --data-port 2368 --ptc-port 9347 --host DEST [--seconds N]
+                    [--lead-in S] [--fault-hz HZ]
 """
 
 from __future__ import annotations
@@ -25,6 +36,7 @@ import socket
 import struct
 import threading
 import time
+import zlib
 
 LASERS = 32
 BLOCKS = 8
@@ -53,6 +65,21 @@ def packet(seq: int, azimuth0: int, utc: list[int], usec: int) -> bytes:
     out = pre + hdr + body + tail
     assert len(out) == 1080, len(out)
     return out
+
+
+def fault_message(rolling: int) -> bytes:
+    """A 99-byte fault message laid out as FaultMessageVersion4_3 (no fault, sensor running)."""
+    head = struct.pack("<HB6sIBBBBBBI", 0xDCCD, 3, bytes(6), 0, 0x02, 0x05, 0x01, rolling & 0xFF, 0, 0, 0)
+    body = head + bytes(27) + bytes(8) + bytes([0, 0]) + bytes(3)
+    assert len(body) == 63, len(body)
+    out = body + struct.pack("<I", zlib.crc32(body)) + bytes(32)
+    assert len(out) == 99, len(out)
+    return out
+
+
+def no_delimiter() -> bytes:
+    """A data-sized packet with neither 0xEE 0xFF nor 0xCD 0xDC: the SDK must still warn for it."""
+    return bytes(1080)
 
 
 def stream():
@@ -125,16 +152,32 @@ def main() -> None:
     ap.add_argument("--ptc-port", type=int, default=9347)
     ap.add_argument("--host", required=True, help="where to send the data packets")
     ap.add_argument("--seconds", type=float, default=30.0)
+    ap.add_argument("--lead-in", type=float, default=0.0,
+                    help="seconds of fault messages and packets without a delimiter before the data")
+    ap.add_argument("--fault-hz", type=float, default=0.0, help="fault messages a second among the data")
     a = ap.parse_args()
     stop = threading.Event()
     threading.Thread(target=ptc_server, args=(a.sensor_ip, a.ptc_port, stop), daemon=True).start()
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     out.bind((a.sensor_ip, 0))
+    faults = garbage = 0
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < a.lead_in:
+        out.sendto(fault_message(faults), (a.host, a.data_port))
+        faults += 1
+        if faults % 100 == 1:
+            out.sendto(no_delimiter(), (a.host, a.data_port))
+            garbage += 1
+        time.sleep(0.005)
+    every = round(1e6 / PKT_US / a.fault_hz) if a.fault_hz > 0 else 0
     n = 0
     t0 = time.monotonic()
     for p in stream():
         out.sendto(p, (a.host, a.data_port))
         n += 1
+        if every and n % every == 0:
+            out.sendto(fault_message(faults), (a.host, a.data_port))
+            faults += 1
         target = t0 + n * PKT_US / 1e6
         now = time.monotonic()
         if now - t0 > a.seconds:
@@ -142,7 +185,8 @@ def main() -> None:
         if target > now:
             time.sleep(target - now)
     stop.set()
-    print(f"fake_xt32: sent {n} packets from {a.sensor_ip}")
+    print(f"fake_xt32: sent {n} packets from {a.sensor_ip}, {faults} fault messages, "
+          f"{garbage} packets without a delimiter")
 
 
 if __name__ == "__main__":

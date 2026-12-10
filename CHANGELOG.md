@@ -2,7 +2,15 @@
 
 All notable changes to the Hesai Lidar ROS2 Driver project will be documented in this file.
 
-## [Unreleased] (next tag: v2.0.10-metrolla.6)
+## [Unreleased] (next tag: v2.0.10-metrolla.7)
+
+### Changed
+- **One log line a minute instead of one per cloud.** The vendor's `frame:N points:P packet:K start time:S end time:E` (10 lines a second in `docker logs` for a 10 Hz sensor) is at ROS debug level; the driver prints `hesai-driver: first cloud: frame N, P points, K packets; F fault-message packets skipped before it; then a summary once a minute` and then, at most once a minute, `hesai-driver: last 60 s: C clouds (frames A-B, M missing), K packets, L lost, F fault messages` (`src/manager/frame_summary.hpp`; AGENTS.md "Driver log"). Both modes, live and recording. Point output unchanged. Tests: `tests/unit/test_quiet_logs.py`, regression bug 8, smoke (no `frame:` line, one first-cloud line).
+
+### Fixed
+- **AT128 fault messages on the data port no longer warn "Packet with invaild delimiter" at start** (a real AT128P, firmware 4.50.19: 6-8 warnings at each start, 2.3.3 certification). Its 99-byte fault messages (`cd dc 03 00`, the SDK's `FaultMessageVersion4_3` layout, CRC-32 at bytes 63-66; 60,327 of them in the 302 s capture, about 200 a second) reached the SDK's decoder selection before the first data packet. A packet starting `0xCD 0xDC` (at byte 0 or after a SOME/IP header) is now skipped and counted there (reported once in the first-cloud line); any other packet without a data delimiter still warns. First SDK patch: `patches/sdk/0001-skip-fault-messages-before-the-decoder.patch`, applied by the Dockerfile to the image's copy (the submodule stays at `bae81f2`), logic in `src/manager/fault_message.hpp`. The decoder choice and the clouds are unchanged. Tests: the vendor `UdpParser` compiled with and without the patch (`tests/unit/test_quiet_logs.py`), regression bug 7, the real-layout fault message in `fake_xt32.py` and smoke (10 s of fault messages and packets without a delimiter before the data).
+
+## v2.0.10-metrolla.6
 
 ### Fixed
 - **sensor-tool set-net on a real PandarXT-32** (firmware 1.0.15, 9 Dec 2026): the XT32 takes a new address at once and never answers PTC 0x21, so the session was cut and the change reported `unverified` (exit 5) although it had worked. A cut session at an address change is now followed by looking for the sensor at the new address, as after an answer (`set`, with a warning); a cut session without a new address stays an error. Fake sensor fault `mute_on_move`; tests `test_set_net_on_a_sensor_that_moves_without_answering_is_set` (PTC and HTTP sensor) and `test_a_cut_session_without_a_new_address_stays_unverified`.

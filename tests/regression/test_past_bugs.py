@@ -15,6 +15,11 @@
    no cloud ("open pcap file error" / "Not a valid .pcap file" in its log), and a last record cut
    short makes it stop for ever without ending or looping. The driver is never started on such a
    file: the contract refuses first.
+7. A real AT128P (2.3.3 certification, 9 Dec 2026) sends its fault messages (99 bytes, 0xCD 0xDC,
+   about 200 a second) to the data port; at each start the SDK warned "Packet with invaild
+   delimiter" for every one that came before the first data packet (6 and 8 in two runs).
+8. The driver printed a line for every cloud ("frame:N points:P packet:K ..."): 10 lines a second
+   in docker logs for a 10 Hz sensor (the same AT128P run: 6,000 lines in 10 minutes).
 """
 
 from __future__ import annotations
@@ -188,3 +193,21 @@ def test_bug6_the_driver_never_starts_on_a_file_it_cannot_read(name, how, monkey
     assert calls == []
     (line,) = capsys.readouterr().err.splitlines()
     assert line.startswith(f"hesai-driver: refusing to start: RECORDING_FILE='{h.RECORDINGS_DIR}{name}'")
+
+
+def test_bug7_at128_fault_messages_before_the_decoder_are_not_warned(sdk_vendor_steps, sdk_patched_steps):
+    """The vendor's UdpParser with the image's patch: fault messages laid out as the real AT128P's
+    (FaultMessageVersion4_3, CRC-32 at bytes 63-66) are skipped and counted; a packet without any
+    delimiter still warns; the first data packet still chooses the AT128 decoder."""
+    assert sdk_vendor_steps["after-faults"]["warnings"] == "6"  # the bug, on the unpatched SDK
+    assert sdk_patched_steps["after-faults"] == {"warnings": "0", "skipped": "6", "decoder": "none"}
+    assert sdk_patched_steps["after-garbage"]["warnings"] == "2"
+    assert sdk_patched_steps["after-data"]["decoder"] == "AT128"
+
+
+def test_bug8_one_log_line_a_minute_not_one_per_cloud(frame_summary_lines):
+    assert frame_summary_lines["first"].startswith("hesai-driver: first cloud: ")
+    assert frame_summary_lines["printed-in-first-minute"] == "0"  # 599 clouds, no line
+    assert frame_summary_lines["minute-1"].startswith("hesai-driver: last 60 s: 601 clouds ")
+    driver = (REPO / "src" / "manager" / "source_driver_ros2.hpp").read_text()
+    assert 'printf("frame:%d' not in driver
