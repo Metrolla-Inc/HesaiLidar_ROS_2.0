@@ -26,6 +26,13 @@ WORKDIR /hesai_ws
 # Copy the source code
 COPY . src/
 
+# Metrolla's patches to the vendor SDK (patches/sdk/, AGENTS.md "Vendor SDK patches"), applied to
+# this copy only: the submodule stays at the vendor's commit. --fuzz=0: a patch that no longer fits
+# the SDK fails the build instead of landing somewhere else.
+RUN for p in src/patches/sdk/*.patch; do \
+        patch -d src/src/driver/HesaiLidar_SDK_2.0 -p1 --forward --fuzz=0 --no-backup-if-mismatch < "$p" || exit 1; \
+    done
+
 # Build the workspace
 RUN source /opt/ros/jazzy/setup.bash && \
     colcon build --parallel-workers $(nproc) --cmake-args -DCMAKE_BUILD_TYPE=Release
