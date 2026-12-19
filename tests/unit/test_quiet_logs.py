@@ -142,3 +142,11 @@ def test_the_image_applies_every_patch_to_its_copy_before_the_build():
     assert DOCKERFILE.index("COPY . src/") < run < DOCKERFILE.index("colcon build")
     assert ("patch -d src/src/driver/HesaiLidar_SDK_2.0 -p1 --forward --fuzz=0 --no-backup-if-mismatch "
             '< "$p" || exit 1') in DOCKERFILE
+
+
+# ---- 3. the image can record (A-98) ----------------------------------------------------------
+
+def test_the_image_has_ros2_bag_with_the_mcap_storage():
+    """Certification needed a second image to record a bag: ros2 bag and the mcap plugin ship here."""
+    assert "ros-jazzy-ros2bag" in DOCKERFILE
+    assert "ros-jazzy-rosbag2-storage-mcap" in DOCKERFILE
