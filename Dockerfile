@@ -37,7 +37,9 @@ RUN for p in src/patches/sdk/*.patch; do \
 RUN source /opt/ros/jazzy/setup.bash && \
     colcon build --parallel-workers $(nproc) --cmake-args -DCMAKE_BUILD_TYPE=Release
 
-RUN apt-get update && apt-get install -y ros-jazzy-rviz2
+# ros2 bag with mcap storage, so a bag can be recorded from this image (A-98).
+RUN apt-get update && apt-get install -y ros-jazzy-rviz2 ros-jazzy-ros2bag ros-jazzy-rosbag2-storage-mcap \
+    && rm -rf /var/lib/apt/lists/*
 
 # Copy entrypoint script
 COPY entrypoint.sh /entrypoint.sh
